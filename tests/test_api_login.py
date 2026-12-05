@@ -5,10 +5,13 @@
 """
 from __future__ import annotations
 
+import base64
 import importlib.util
+import json
 import sys
 import types
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 COMPONENT_DIR = (
@@ -36,6 +39,7 @@ _load_component()
 api_module = sys.modules[f"{PACKAGE}.api"]
 ZhongranGasApi = api_module.ZhongranGasApi
 GasAuthError = api_module.GasAuthError
+GasApiError = api_module.GasApiError
 GasSmsError = api_module.GasSmsError
 
 
@@ -245,6 +249,78 @@ class SmsLoginApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("authCode.do", url)
         self.assertIn("flag=13800138000", url)
         self.assertEqual(kwargs["headers"]["platform"], "mp-weixin")
+
+    async def test_monthly_usage_splits_years_and_normalizes_months(self) -> None:
+        api, session = self.make_api(
+            [
+                FakeResponse(
+                    text=(
+                        '{"status":"1","data":{"payGasCheckList":['
+                        '{"recordMonth":"202611","curQty":"40"},'
+                        '{"recordMonth":"2026-10","curQty":"26"}]}}'
+                    )
+                ),
+                FakeResponse(
+                    text=(
+                        '{"status":"1","data":{"payGasCheckList":['
+                        '{"recordMonth":"202512","curQty":"50"},'
+                        '{"recordMonth":"2025-11","curQty":"46"}]}}'
+                    )
+                ),
+            ]
+        )
+        api.cust_name = "张三"
+        rows = await api.get_monthly_usage(now=datetime(2026, 12, 5))
+        self.assertEqual(
+            [r["month"] for r in rows],
+            ["202611", "202610", "202512", "202511"],
+        )
+        self.assertEqual([r["qty"] for r in rows], [40.0, 26.0, 50.0, 46.0])
+        self.assertEqual(len(session.requests), 2)
+
+        def sent_params(index: int) -> dict:
+            body = session.requests[index][2]["data"]["params"]
+            return json.loads(base64.b64decode(body))
+
+        current = sent_params(0)
+        self.assertEqual(current["startTime"], "202601")
+        self.assertEqual(current["endTime"], "202612")
+        previous = sent_params(1)
+        self.assertEqual(previous["startTime"], "202501")
+        self.assertEqual(previous["endTime"], "202512")
+
+    async def test_monthly_usage_current_year_failure_raises(self) -> None:
+        api, _ = self.make_api(
+            [
+                FakeResponse(text='{"status":"2","message":""}'),
+                FakeResponse(
+                    text=(
+                        '{"status":"1","data":{"payGasCheckList":['
+                        '{"recordMonth":"202512","curQty":"50"}]}}'
+                    )
+                ),
+            ]
+        )
+        api.cust_name = "张三"
+        with self.assertRaises(GasApiError):
+            await api.get_monthly_usage(now=datetime(2026, 12, 5))
+
+    async def test_monthly_usage_previous_year_failure_keeps_current(self) -> None:
+        api, _ = self.make_api(
+            [
+                FakeResponse(
+                    text=(
+                        '{"status":"1","data":{"payGasCheckList":['
+                        '{"recordMonth":"202611","curQty":"40"}]}}'
+                    )
+                ),
+                FakeResponse(text='{"status":"2","message":""}'),
+            ]
+        )
+        api.cust_name = "张三"
+        rows = await api.get_monthly_usage(now=datetime(2026, 12, 5))
+        self.assertEqual([r["month"] for r in rows], ["202611"])
+        self.assertEqual(rows[0]["qty"], 40.0)
 
 
 if __name__ == "__main__":

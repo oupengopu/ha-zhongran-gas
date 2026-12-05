@@ -3,6 +3,19 @@
 本文件按「日期 / 对象 / 原因 / 证据 / 回滚」记录每次会影响运行行为的改动。
 只改文档、注释、测试的提交可以只写一行说明；改接口、配置流程、实体、存储结构必须写全五段。
 
+## 0.3.1 — 2026-12-05
+
+- **对象**：`custom_components/zhongran_gas/api.py`（`get_monthly_usage` 拆分为按自然年查询）、`tests/test_api_login.py`、`manifest.json`。
+- **原因**：用户升级 0.3.0 后 HA 显示「今年累计用气 0、当前阶梯 1、距下一档 361、当前气价 3.29」，但账户历史月度数据到 2026-10 已累计 386 方，按 0-360/361-600 阶梯应为第二档 3.95。定位到月度用气查询有两个兼容问题：① 原实现用 `now - 365 天` 生成 `startTime`，跨年时会请求 13 个月，服务端对超过 1 年的区间可能静默返回 `status=2`；② `recordMonth` 只接受 6 位数字，服务端若返回 `2026-10` 这类格式会被整行丢弃。两者都会让 `rows` 为空，coordinator 把 ytd 算成 0，从而错判第一档。
+- **证据**：
+  - 修复前用户 HA 截图：今年累计 `0 m³`、当前阶梯 `1`、距下一档 `361 m³`、当前气价 `3.29`；历史月度样本（`tools/zhongran/monthlyUsage.json`）2026 年至 10 月累计 386 方，应命中第二档。
+  - 离线单测新增 3 项：当前年/上一年分别请求并校验 `startTime/endTime`；`2026-10` 与 `202610` 都能归一化；当前年查询失败会上抛，上一年失败只降级不拖累今年 ytd。共 16 项全部通过。
+  - `py_compile` 通过；改动文件 `ruff check` 通过。
+- **回滚**：
+  - 代码：切回 `v0.3.0`（提交 `e0d831d`）；或 `git revert <0.3.1 合并提交>`。
+  - 数据：无配置 entry 结构变更，不需要迁移。
+  - 运行：把 `custom_components/zhongran_gas` 换回 v0.3.0 目录并重启 HA。
+
 ## 0.3.0 — 2026-12-05
 
 - **对象**：`custom_components/zhongran_gas/`（`const.py`、`api.py`、`config_flow.py`、`coordinator.py`、`translations/zh-Hans.json`、`strings.json`、`manifest.json`），以及 `tests/test_api_login.py`、`scripts/sms_login_probe.py`、README、`docs/获取私有凭据.md`。

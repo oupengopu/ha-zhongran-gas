@@ -15,6 +15,6 @@
   - 线上只读探针：`python scripts/sms_login_probe.py --mobile <占位号> --captcha-only` 成功取回真实图形验证码（485 字节 JPEG），未发送短信、未登录。
   - **未验证**：真实手机号收短信、真实登录、`getBindGasCustList` 真实返回，需要用户手机配合；在完成前不合并 `main`、不打正式 release。
 - **回滚**：
-  - 代码：`git revert <0.3.0 提交>`；或切回 `v0.2.4`（提交 `098931c`）。
+  - 代码：`git revert f18216f`；或切回 `v0.2.4`（提交 `098931c`）。
   - 数据：本次没有改配置 entry 结构；`mobile` 是新增可选字段，旧 entry 不需要迁移。
   - 运行：把 `custom_components/zhongran_gas` 换回 v0.2.4 目录并重启 HA。

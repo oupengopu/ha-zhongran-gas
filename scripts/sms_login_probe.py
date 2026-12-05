@@ -91,6 +91,7 @@ async def run(
         print(f"  userId: {api.user_id}")
         print(f"  mas: {api.mas or '(空)'}")
 
+        await api.init_request()
         customers = await api.get_bind_customers()
         if not customers:
             print("没有查到已绑定户号")

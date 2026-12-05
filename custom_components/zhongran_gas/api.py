@@ -30,6 +30,7 @@ from .const import (
     URL_CAPTCHA,
     URL_CHECK_TOKEN,
     URL_CUST_INFO,
+    URL_INIT,
     URL_LOGIN_SMS,
     URL_METHOD_ENCRYPT,
     URL_PAYMENT_LOG,
@@ -378,6 +379,22 @@ class ZhongranGasApi:
                 )
         return customers
 
+    async def init_request(self, user_id: str | None = None) -> bool:
+        """发一次小程序埋点初始化请求（对齐参考实现，失败可忽略）。"""
+        data = {
+            "appUseType": "0",
+            "clickType": "10",
+            "eventType": "1",
+            "channelType": "6",
+            "userId": user_id or self.user_id,
+        }
+        try:
+            result = await self._post_form(URL_INIT, data)
+        except GasApiError as err:
+            _LOGGER.debug("初始化埋点失败（忽略）: %s", err)
+            return False
+        return str(result.get("status")) in ("0", "1")
+
     async def check_token(self) -> dict[str, Any]:
         """校验当前 mas token 是否仍然有效。"""
         j = await self._post_json(URL_CHECK_TOKEN, {})
@@ -405,8 +422,11 @@ class ZhongranGasApi:
         if str(j.get("status")) != "1" or not isinstance(j.get("data"), dict):
             raise GasApiError(f"账户查询失败: {j.get('message')}")
         d = j["data"]
+        balance = d.get("newCountMoney")
+        if balance in (None, ""):
+            balance = d.get("countMoney") or d.get("balance")
         return {
-            "balance": d.get("newCountMoney"),
+            "balance": balance,
             "owe": d.get("oweMoney") or "0",
             "reading": d.get("lastRecord"),
             "reading_time": d.get("lastRecordTime"),

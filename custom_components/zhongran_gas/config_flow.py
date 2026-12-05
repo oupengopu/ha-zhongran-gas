@@ -4,8 +4,8 @@
   图形验证码 → sendsms3.do 发短信 → xcxMobileUserLogin 登录
   → getBindGasCustList 发现户号 → 用户号做一次 getCustInfo 校验 → 建 entry
 
-Token 导入保留给缴费端（pay）账号：那条链路的短信接口被网关封了，
-只能从抓包拿 accessToken / userId / mas。
+Token 导入保留给在线端抓包和旧配置：缴费端（pay）的请求头/字段映射
+本集成没有适配，缴费端请用参考项目 yahooor/zr-gas-ha。
 """
 from __future__ import annotations
 
@@ -110,7 +110,8 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
             description_placeholders={
                 "howto": (
-                    "推荐用手机号 + 短信验证码；Token 导入只给缴费端账号使用"
+                    "推荐用手机号 + 短信验证码（在线端）。"
+                    "Token 导入用于在线端抓包或旧配置；缴费端（pay）本集成未适配。"
                 )
             },
         )
@@ -142,7 +143,8 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "cannot_connect"
             else:
                 title = f"燃气 {user_input['cust_name']}"
-                return self.async_create_entry(title=title, data=user_input)
+                data = {**user_input, "auth_method": "token"}
+                return self.async_create_entry(title=title, data=data)
 
         return self.async_show_form(
             step_id="token",
@@ -274,6 +276,8 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         errors: dict[str, str] = {}
         if not self._customers:
+            # 对齐小程序真实行为：先发一次埋点初始化，失败不影响户号查询
+            await self._api.init_request()
             try:
                 self._customers = await self._api.get_bind_customers()
             except GasAuthError as err:
@@ -352,6 +356,7 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             "cust_name": customer["cust_name"],
             "mas": self._api.mas,
             "mobile": self._mobile,
+            "auth_method": "sms",
         }
         title = f"燃气 {customer['cust_name']}"
         await self._close_login_api()
@@ -374,10 +379,82 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         self._reauth_entry = entry
         self._mobile = _normalize_mobile(entry_data.get("mobile"))
+        # 旧版本没有 auth_method；没有手机号的旧 entry 默认按 Token 导入处理，
+        # 避免把缴费端/老用户强行推去走短信。
+        method = str(entry_data.get("auth_method") or "token")
+        if method == "token":
+            return await self.async_step_reauth_token()
+
         await self._ensure_login_api(entry_data)
         if not self._mobile:
             return await self.async_step_reauth_mobile()
         return await self.async_step_captcha()
+
+    async def async_step_reauth_token(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Token 导入账号重新认证：不强制手机号，也不碰短信接口。"""
+        assert self._reauth_entry is not None
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            access_token = str(user_input.get("access_token") or "").strip()
+            user_id = str(user_input.get("user_id") or "").strip()
+            mas = str(user_input.get("mas") or "").strip()
+            if not access_token or not user_id:
+                errors["base"] = "token_required"
+            else:
+                old = self._reauth_entry.data
+                api = ZhongranGasApi(
+                    async_get_clientsession(self.hass),
+                    access_token=access_token,
+                    user_id=user_id,
+                    cust_code=str(old.get("cust_code") or ""),
+                    cust_name=str(old.get("cust_name") or ""),
+                    mas=mas or str(old.get("mas") or ""),
+                )
+                try:
+                    await api.get_cust_info()
+                except GasAuthError as err:
+                    _LOGGER.warning("Token 重新认证失败（凭据）: %s", err)
+                    errors["base"] = "invalid_auth"
+                except GasApiError as err:
+                    _LOGGER.warning("Token 重新认证失败（连接）: %s", err)
+                    errors["base"] = "cannot_connect"
+                else:
+                    data = {
+                        **old,
+                        "access_token": access_token,
+                        "user_id": user_id,
+                        "mas": mas or str(old.get("mas") or ""),
+                        "auth_method": "token",
+                    }
+                    options = {
+                        key: value
+                        for key, value in self._reauth_entry.options.items()
+                        if key not in ("access_token", "user_id", "mas", "mobile")
+                    }
+                    self.hass.config_entries.async_update_entry(
+                        self._reauth_entry, data=data, options=options
+                    )
+                    return self.async_abort(reason="reauth_successful")
+
+        return self.async_show_form(
+            step_id="reauth_token",
+            data_schema=vol.Schema(
+                {
+                    vol.Required("access_token"): str,
+                    vol.Required("user_id"): str,
+                    vol.Optional("mas", default=""): str,
+                }
+            ),
+            errors=errors,
+            description_placeholders={
+                "cust_code": str(
+                    self._reauth_entry.data.get("cust_code") or ""
+                ),
+            },
+        )
 
     async def async_step_reauth_mobile(
         self, user_input: dict[str, Any] | None = None
@@ -424,6 +501,7 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "user_id": self._api.user_id,
                 "mas": self._api.mas,
                 "mobile": self._mobile,
+                "auth_method": "sms",
             }
         )
         # 旧版本的选项页可能把 token 写进了 options；coordinator 里 options

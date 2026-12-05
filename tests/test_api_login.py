@@ -183,6 +183,17 @@ class SmsLoginApiTest(unittest.IsolatedAsyncioTestCase):
         api.user_id = "123456"
         self.assertEqual(await api.get_bind_customers(), [])
 
+    async def test_init_request(self) -> None:
+        api, session = self.make_api(
+            [FakeResponse(text='{"status":1,"message":"成功"}')]
+        )
+        api.user_id = "123456"
+        self.assertTrue(await api.init_request())
+        _method, url, kwargs = session.requests[0]
+        self.assertIn("/tracking/buriedPointEvent/add", url)
+        self.assertEqual(kwargs["data"]["userId"], "123456")
+        self.assertEqual(kwargs["data"]["clickType"], "10")
+
     async def test_bind_customers(self) -> None:
         api, session = self.make_api(
             [

@@ -48,6 +48,15 @@
         "data": {
           "mobile": "手机号"
         }
+      },
+      "reauth_token": {
+        "title": "重新认证 - Token 导入",
+        "description": "原配置是 Token 导入（户号 {cust_code}）。请粘贴新的 accessToken / userId；mas 不填则保留旧值。缴费端 Token 本集成未适配。",
+        "data": {
+          "access_token": "accessToken",
+          "user_id": "userId",
+          "mas": "x-mas-app-info（留空不变）"
+        }
       }
     },
     "error": {
@@ -59,7 +68,8 @@
       "invalid_sms_code": "短信验证码错误或已过期，请重新获取",
       "no_accounts": "这个手机号下没有查到已绑定的燃气户号",
       "invalid_customer": "请选择列表里的燃气户号",
-      "account_mismatch": "登录成功，但这个手机号查不到原来的户号，请确认手机号是否属于原账户"
+      "account_mismatch": "登录成功，但这个手机号查不到原来的户号，请确认手机号是否属于原账户",
+      "token_required": "accessToken 和 userId 都是必填项"
     },
     "abort": {
       "already_configured": "这个户号已经添加过了",

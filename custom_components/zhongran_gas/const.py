@@ -23,6 +23,7 @@ URL_SEND_SMS = f"{BASE}/user/sendsms3.do"
 URL_LOGIN_SMS = f"{BASE}/user/xcxMobileUserLogin"
 URL_BIND_CUSTOMERS = f"{BASE}/crm_controller/user/getBindGasCustList"
 URL_CHECK_TOKEN = f"{BASE}/wisdom/auth/checkMasInfo"
+URL_INIT = f"{BASE}/tracking/buriedPointEvent/add"
 
 # 登录返回的 sid 需要加这个前缀，才是完整的 x-mas-app-info
 X_MAS_SID_PREFIX = "aaahg10001/"

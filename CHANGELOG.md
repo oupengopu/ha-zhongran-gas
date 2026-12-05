@@ -3,6 +3,14 @@
 本文件按「日期 / 对象 / 原因 / 证据 / 回滚」记录每次会影响运行行为的改动。
 只改文档、注释、测试的提交可以只写一行说明；改接口、配置流程、实体、存储结构必须写全五段。
 
+## 未发布 — 2026-12-06（文档修正）
+
+- **对象**：`README.md`。
+- **原因**：文档写 `sensor.gas_info`，但 `sensor.py` 里实体 ID 是 `sensor.gas_{description.key}`，`gas_info` 的 key 会生成 `sensor.gas_gas_info`；实际实体比文档多一个 `gas_`。
+- **行为**：只改 README 的实体表、属性说明和卡片 YAML，统一为 `sensor.gas_gas_info`；**不改 `sensor.py`，不改实体 ID**。
+- **证据**：`sensor.py` 的 `key="gas_info"` 与 `self.entity_id = f"sensor.gas_{description.key}"`；README 旧值 `sensor.gas_info` 已 0 命中。
+- **回滚**：`git revert` 本提交。
+
 ## 0.3.2-beta.3 — 2026-12-06（测试版）
 
 - **对象**：`custom_components/zhongran_gas/api.py`、`config_flow.py`、`manifest.json`、`strings.json`、`translations/zh-Hans.json`、`tests/test_api_login.py`。

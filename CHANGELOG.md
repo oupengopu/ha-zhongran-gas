@@ -3,6 +3,14 @@
 本文件按「日期 / 对象 / 原因 / 证据 / 回滚」记录每次会影响运行行为的改动。
 只改文档、注释、测试的提交可以只写一行说明；改接口、配置流程、实体、存储结构必须写全五段。
 
+## 0.3.2-beta.2 — 2026-12-06（测试版）
+
+- **对象**：`custom_components/zhongran_gas/config_flow.py`、`manifest.json`、`strings.json`、`translations/zh-Hans.json`。
+- **原因**：用户要求重新发布 0.3.2 测试版；`0.3.2-beta.1` 已于 2026-12-06 撤回。本版代码与 beta.1 相同，仅版本号和发布记录变化。
+- **行为**：短信登录选择户号后必须补全户主真名（拒绝 `*` / `＊` 打码名）；用真名调用 `getCustInfo` 校验后建 entry；选项页可改已有 entry 的真名并同步标题；Token 导入同样拒绝打码名。
+- **证据**：13 项离线单测、`py_compile`、`ruff`、配置流桩测试全部通过（短信→真名→建 entry、打码名拒绝、真名传入 `getCustInfo`、选项页改真名、Token 导入拒绝打码名）。真机短信登录后的月度用气/阶梯仍待验证。
+- **回滚**：删除 Release/tag `v0.3.2-beta.2`；正式版 Latest 保持 `v0.2.4`。
+
 ## 0.3.2-beta.1 — 2026-12-05（测试版，2026-12-06 已撤回）
 
 - **对象**：`custom_components/zhongran_gas/config_flow.py`、`manifest.json`、`strings.json`、`translations/zh-Hans.json`。

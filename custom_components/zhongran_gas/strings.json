@@ -42,6 +42,13 @@
           "customer": "燃气户号"
         }
       },
+      "real_name": {
+        "title": "补全户主姓名",
+        "description": "户号 {cust_code} 返回的姓名是：{discovered_name}\n\n月度用气接口需要完整真名；如果上面是 *继霞 这种打码值，请填写户主全名（不要带 *）。",
+        "data": {
+          "cust_name": "户主真名"
+        }
+      },
       "reauth_mobile": {
         "title": "重新认证",
         "description": "原配置里没有手机号。请输入当时登录「中燃在线」的手机号，后面会用短信验证码重新登录。",
@@ -68,6 +75,7 @@
       "invalid_sms_code": "短信验证码错误或已过期，请重新获取",
       "no_accounts": "这个手机号下没有查到已绑定的燃气户号",
       "invalid_customer": "请选择列表里的燃气户号",
+      "invalid_cust_name": "请填写完整户主姓名，不能是 * 开头的打码值",
       "account_mismatch": "登录成功，但这个手机号查不到原来的户号，请确认手机号是否属于原账户",
       "token_required": "accessToken 和 userId 都是必填项"
     },
@@ -84,6 +92,7 @@
         "description": "{note}",
         "data": {
           "scan_interval": "刷新间隔（分钟）",
+          "cust_name": "户主真名（打码名请改全名）",
           "access_token": "新 accessToken（留空不变）",
           "user_id": "新 userId（留空不变）",
           "mas": "新 x-mas-app-info（留空不变）"
@@ -92,7 +101,8 @@
     },
     "error": {
       "cannot_connect": "连接失败，新凭据未保存，检查网络或参数",
-      "invalid_auth": "accessToken 无效，新凭据未保存，请重新抓取"
+      "invalid_auth": "accessToken 无效，新凭据未保存，请重新抓取",
+      "invalid_cust_name": "请填写完整户主姓名，不能是 * 开头的打码值"
     }
   }
 }

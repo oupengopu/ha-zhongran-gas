@@ -44,6 +44,11 @@ def _valid_mobile(value: str) -> bool:
     return bool(_MOBILE_RE.fullmatch(value))
 
 
+def _valid_full_name(value: str) -> bool:
+    """户主真名至少 2 个字，且不能是 *继霞 这种打码值。"""
+    return len(value) >= 2 and "*" not in value and "＊" not in value
+
+
 STEP_TOKEN_SCHEMA = vol.Schema(
     {
         vol.Required("access_token"): str,
@@ -70,6 +75,7 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._api: ZhongranGasApi | None = None
         self._mobile = ""
         self._customers: list[dict[str, str]] = []
+        self._chosen_customer: dict[str, str] | None = None
         self._reauth_entry: config_entries.ConfigEntry | None = None
 
     # ── 首次添加 ────────────────────────────────────────────
@@ -122,29 +128,33 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            await self.async_set_unique_id(user_input["cust_code"])
-            self._abort_if_unique_id_configured()
-
-            api = ZhongranGasApi(
-                async_get_clientsession(self.hass),
-                access_token=user_input["access_token"],
-                user_id=user_input["user_id"],
-                cust_code=user_input["cust_code"],
-                cust_name=user_input["cust_name"],
-                mas=user_input["mas"],
-            )
-            try:
-                await api.get_cust_info()
-            except GasAuthError as err:
-                _LOGGER.warning("Token 验证失败（凭据）: %s", err)
-                errors["base"] = "invalid_auth"
-            except GasApiError as err:
-                _LOGGER.warning("Token 验证失败（连接）: %s", err)
-                errors["base"] = "cannot_connect"
+            name = str(user_input["cust_name"] or "").strip()
+            if not _valid_full_name(name):
+                errors["base"] = "invalid_cust_name"
             else:
-                title = f"燃气 {user_input['cust_name']}"
-                data = {**user_input, "auth_method": "token"}
-                return self.async_create_entry(title=title, data=data)
+                await self.async_set_unique_id(user_input["cust_code"])
+                self._abort_if_unique_id_configured()
+
+                api = ZhongranGasApi(
+                    async_get_clientsession(self.hass),
+                    access_token=user_input["access_token"],
+                    user_id=user_input["user_id"],
+                    cust_code=user_input["cust_code"],
+                    cust_name=name,
+                    mas=user_input["mas"],
+                )
+                try:
+                    await api.get_cust_info()
+                except GasAuthError as err:
+                    _LOGGER.warning("Token 验证失败（凭据）: %s", err)
+                    errors["base"] = "invalid_auth"
+                except GasApiError as err:
+                    _LOGGER.warning("Token 验证失败（连接）: %s", err)
+                    errors["base"] = "cannot_connect"
+                else:
+                    title = f"燃气 {name}"
+                    data = {**user_input, "cust_name": name, "auth_method": "token"}
+                    return self.async_create_entry(title=title, data=data)
 
         return self.async_show_form(
             step_id="token",
@@ -308,18 +318,11 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if chosen is not None:
             await self.async_set_unique_id(chosen["cust_code"])
             self._abort_if_unique_id_configured()
+            self._chosen_customer = dict(chosen)
             self._api.cust_code = chosen["cust_code"]
-            self._api.cust_name = chosen["cust_name"]
-            try:
-                await self._api.get_cust_info()
-            except GasAuthError as err:
-                _LOGGER.warning("户号校验失败（凭据）: %s", err)
-                errors["base"] = "invalid_auth"
-            except GasApiError as err:
-                _LOGGER.warning("户号校验失败（连接）: %s", err)
-                errors["base"] = "cannot_connect"
-            else:
-                return await self._create_entry(chosen)
+            # 先不要用发现到的姓名去建 entry：它可能是 *继霞 这种打码值。
+            # 下一步让用户填完整真名，再用完整姓名校验并落库。
+            return await self.async_step_real_name()
 
         if len(self._customers) > 1:
             schema = vol.Schema(
@@ -344,6 +347,51 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
             description_placeholders={
                 "count": str(len(self._customers)),
+            },
+        )
+
+    async def async_step_real_name(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """选择户号后补全户主真名。
+
+        中燃的 getBindGasCustList 可能返回 *继霞 这种打码姓名；月度用气
+        接口的 idNo 需要完整真名，否则列表为空，今年累计和阶梯都会变成 0。
+        """
+        if self._api is None or self._chosen_customer is None:
+            return await self.async_step_user()
+
+        errors: dict[str, str] = {}
+        discovered = self._chosen_customer.get("cust_name", "")
+        default_name = "" if "*" in discovered or "＊" in discovered else discovered
+
+        if user_input is not None:
+            name = str(user_input.get("cust_name") or "").strip()
+            if not _valid_full_name(name):
+                errors["base"] = "invalid_cust_name"
+            else:
+                self._api.cust_name = name
+                try:
+                    await self._api.get_cust_info()
+                except GasAuthError as err:
+                    _LOGGER.warning("户号真名校验失败（凭据）: %s", err)
+                    errors["base"] = "invalid_auth"
+                except GasApiError as err:
+                    _LOGGER.warning("户号真名校验失败（连接）: %s", err)
+                    errors["base"] = "cannot_connect"
+                else:
+                    self._chosen_customer["cust_name"] = name
+                    return await self._create_entry(self._chosen_customer)
+
+        return self.async_show_form(
+            step_id="real_name",
+            data_schema=vol.Schema(
+                {vol.Required("cust_name", default=default_name): str}
+            ),
+            errors=errors,
+            description_placeholders={
+                "cust_code": self._chosen_customer["cust_code"],
+                "discovered_name": discovered or "未返回",
             },
         )
 
@@ -579,15 +627,25 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 elif old_value:
                     data[key] = old_value
 
-            # 新凭据先验证再落库：粘错 token 会让 entry 进入 SETUP_RETRY，
+            # 户主真名单独处理：它是月度用气接口的 idNo，打码名会让阶梯归零
+            old_name = self._current("cust_name")
+            new_name = (user_input.get("cust_name") or "").strip()
+            name_invalid = bool(new_name) and not _valid_full_name(new_name)
+            name_changed = bool(
+                new_name and (new_name != old_name or name_invalid)
+            )
+            if name_invalid:
+                errors["base"] = "invalid_cust_name"
+
+            # 新凭据/新姓名先验证再落库：粘错 token 会让 entry 进入 SETUP_RETRY，
             # 所有实体一起 unavailable，只能再进选项页改回来
-            if changed:
+            if (changed or name_changed) and not name_invalid:
                 api = ZhongranGasApi(
                     async_get_clientsession(self.hass),
                     access_token=data.get("access_token", ""),
                     user_id=data.get("user_id", ""),
                     cust_code=self._current("cust_code"),
-                    cust_name=self._current("cust_name"),
+                    cust_name=new_name if name_changed else old_name,
                     mas=data.get("mas", ""),
                 )
                 try:
@@ -600,6 +658,15 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     errors["base"] = "cannot_connect"
 
             if not errors:
+                if name_changed:
+                    data["cust_name"] = new_name
+                    # 配置项标题跟着改，避免界面上一直显示 *继霞
+                    self.hass.config_entries.async_update_entry(
+                        self.config_entry, title=f"燃气 {new_name}"
+                    )
+                elif old_name:
+                    # 选项页保存会整体替换 options；不带上旧姓名会退回 data 里的打码值
+                    data["cust_name"] = old_name
                 return self.async_create_entry(title="", data=data)
 
         cur = self.config_entry.options.get(
@@ -612,6 +679,9 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     vol.Optional("scan_interval", default=cur): vol.All(
                         int, vol.Range(min=MIN_SCAN_INTERVAL, max=MAX_SCAN_INTERVAL)
                     ),
+                    vol.Optional(
+                        "cust_name", default=self._current("cust_name")
+                    ): str,
                     vol.Optional("access_token", default=""): str,
                     vol.Optional("user_id", default=""): str,
                     vol.Optional("mas", default=""): str,
@@ -621,7 +691,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             description_placeholders={
                 "note": (
                     "凭据留空表示保持不变；accessToken 过期时只需粘贴新值，"
-                    "保存前会先验证。手机号变更请等 token 失效后走重新认证。"
+                    "保存前会先验证。户主姓名如果是 *继霞 这种打码值，"
+                    "请改成完整真名，否则月度用气和阶梯档位会取不到。"
                 )
             },
         )

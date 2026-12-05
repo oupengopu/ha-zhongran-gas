@@ -13,7 +13,8 @@
   - 离线单测：`python -m unittest discover -s tests`，13 项全部通过（发短信、登录解析、错误分类、户号列表、验证码图片、埋点初始化）。
   - 配置流桩测试：`invalid_mobile` / Token 表单 / 验证码保存 / 验证码表单 / 短信→选户号→建 entry / reauth 清理旧 options token / Token 账号 reauth 分支，全部通过。
   - 线上只读探针：`python scripts/sms_login_probe.py --mobile <占位号> --captcha-only` 成功取回真实图形验证码（485 字节 JPEG），未发送短信、未登录。
-  - **未验证**：真实手机号收短信、真实登录、`getBindGasCustList` 真实返回，需要用户手机配合；在完成前不合并 `main`、不打正式 release。
+  - **真机验证（2026-12-05）**：用户使用真实手机号完成图形验证码 → 收到短信 → 登录成功；按约定未记录手机号、验证码、token 等凭据。
+  - **未覆盖**：缴费端（pay）未适配；多户号场景未专门验证；实体数值以用户 HA 实际显示为准。
 - **回滚**：
   - 代码：切回 `v0.2.4`（提交 `098931c`）；或合并后用 `git revert <0.3.0 合并提交>`。
   - 数据：本次没有改配置 entry 结构；`mobile` / `auth_method` 是新增可选字段，旧 entry 不需要迁移。

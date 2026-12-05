@@ -58,7 +58,7 @@ DEFAULT_SCAN_INTERVAL = 30  # 分钟
 MIN_SCAN_INTERVAL = 10
 MAX_SCAN_INTERVAL = 1440
 
-# ── 阶梯默认值（接口拿不到时兜底，玉林中燃 2026）────────────
+# ── 阶梯默认值（接口拿不到时兜底，示例地区 2026）────────────
 DEFAULT_TIERS = [
     {"from": 0, "to": 360, "price": 3.29},
     {"from": 361, "to": 600, "price": 3.95},

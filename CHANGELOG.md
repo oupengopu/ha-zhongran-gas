@@ -3,6 +3,14 @@
 本文件按「日期 / 对象 / 原因 / 证据 / 回滚」记录每次会影响运行行为的改动。
 只改文档、注释、测试的提交可以只写一行说明；改接口、配置流程、实体、存储结构必须写全五段。
 
+## 未发布 — 2026-12-06（隐私清理）
+
+- **对象**：`README.md`、`CHANGELOG.md`、`config_flow.py`、`strings.json`、`translations/zh-Hans.json`、`const.py`，新增 `docs/发布检查清单.md`。
+- **原因**：准备正式版，公开材料不能出现用户真实姓名或所在地信息。原文档和界面文案把真实打码名当作示例，`const.py` 注释提到具体地区。
+- **行为**：统一改为假数据 `*三`；地区改为“示例地区”；新增正式版发布前隐私与验证清单。**不改实体 ID、登录逻辑、配置结构或版本号。**
+- **证据**：仓库当前树对真实姓名和地区关键词的扫描 0 命中（原词不写入仓库，检查方法见 `docs/发布检查清单.md`）；假数据示例保留 `张三`、`13800138000`、`1234567890`、示例 token；单测、编译、Ruff、翻译 JSON 和配置流冒烟测试均通过。
+- **回滚**：`git revert` 本提交。注意：Git 历史、旧 tag 和旧 Release 仍可能保留清理前的字符串；彻底删除需要单独重写历史/重建 tag，未在本次执行。
+
 ## 0.3.2-beta.4 — 2026-12-06（测试版）
 
 - **对象**：`config_flow.py`、`strings.json`、`translations/zh-Hans.json`、`manifest.json`，并包含提交 `bb24ff0` 的 README 实体名修正。
@@ -33,7 +41,7 @@
 ## 0.3.2-beta.3 — 2026-12-06（测试版）
 
 - **对象**：`custom_components/zhongran_gas/api.py`、`config_flow.py`、`manifest.json`、`strings.json`、`translations/zh-Hans.json`、`tests/test_api_login.py`。
-- **原因**：重认证短信登录成功后仍沿用旧 `cust_name`；如果旧值是 `*继霞` 这种打码名，重新登录后月度用气/阶梯仍然错。另 `_post_form` / `_post_json` 把 HTTP 401/403 当成普通 `GasApiError`，coordinator 不会触发 HA 的“重新认证”，只会把实体打成不可用。
+- **原因**：重认证短信登录成功后仍沿用旧 `cust_name`；如果旧值是 `*三` 这种打码名，重新登录后月度用气/阶梯仍然错。另 `_post_form` / `_post_json` 把 HTTP 401/403 当成普通 `GasApiError`，coordinator 不会触发 HA 的“重新认证”，只会把实体打成不可用。
 - **行为**：短信重认证成功后新增 `reauth_real_name` 步骤，必须填完整真名；`_finish_reauth` 写入 data、清掉 options 里的旧 `cust_name`、同步 entry 标题。HTTP 401/403 改为抛 `GasAuthError`，由 coordinator 触发 `ConfigEntryAuthFailed`，HA 会显示重新认证。
 - **证据**：14 项离线单测（新增 HTTP 401 → `GasAuthError`）、`py_compile`、`ruff`、配置流桩测试（含重认证 → 真名表单、打码名拒绝、真名写入、标题同步）全部通过；真机待验证。
 - **回滚**：删除 Release/tag `v0.3.2-beta.3`；正式版 Latest 保持 `v0.2.4`，或回退到 `v0.3.2-beta.2`。
@@ -49,7 +57,7 @@
 ## 0.3.2-beta.1 — 2026-12-05（测试版，2026-12-06 已撤回）
 
 - **对象**：`custom_components/zhongran_gas/config_flow.py`、`manifest.json`、`strings.json`、`translations/zh-Hans.json`。
-- **原因**：0.3.0 短信登录从 `getBindGasCustList` 取到的户主姓名可能是 `*继霞` 这种打码值，而月度用气接口的 `idNo` 需要完整真名；结果是月度列表为空、今年累计 0、阶梯错判第一档。0.3.1 改查询区间不是根因，已撤回，不在本版中。
+- **原因**：0.3.0 短信登录从 `getBindGasCustList` 取到的户主姓名可能是 `*三` 这种打码值，而月度用气接口的 `idNo` 需要完整真名；结果是月度列表为空、今年累计 0、阶梯错判第一档。0.3.1 改查询区间不是根因，已撤回，不在本版中。
 - **行为**：短信登录并选择户号后，新增「补全户主姓名」步骤；用户必须填完整真名（拒绝 `*` / `＊` 打码值），用真名调用 `getCustInfo` 校验后再建 entry。选项页也增加「户主真名」，已有 entry 可直接改；Token 导入同样拒绝打码名。
 - **证据**：配置流桩测试覆盖「短信→真名→建 entry」「发现打码名→要求补全」「`*三` 被拒绝」「真名传入 getCustInfo」「选项页打码名被拒绝」「选项页改真名后标题同步」「Token 导入拒绝打码名」；13 项离线单测、`py_compile`、改动文件 `ruff` 全部通过。真机短信登录后的月度用气/阶梯待验证。
 - **回滚/撤回**：2026-12-06 按用户要求删除 GitHub Release 与 tag；正式版 Latest 为 `v0.2.4`（提交 `098931c`）。代码提交 `d0815d8` 仍保留在分支 `fix/sms-full-name`，需要恢复时可用该提交重建标签。

@@ -45,7 +45,7 @@ def _valid_mobile(value: str) -> bool:
 
 
 def _valid_full_name(value: str) -> bool:
-    """户主真名至少 2 个字，且不能是 *继霞 这种打码值。"""
+    """户主真名至少 2 个字，且不能是 *三 这种打码值。"""
     return len(value) >= 2 and "*" not in value and "＊" not in value
 
 
@@ -286,7 +286,7 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         if not await self._reauth_account_ok():
                             errors["base"] = "account_mismatch"
                         else:
-                            # 重新登录后也补一次真名：旧 entry 可能存的是 *继霞
+                            # 重新登录后也补一次真名：旧 entry 可能存的是 *三
                             return await self.async_step_reauth_real_name()
                     else:
                         return await self.async_step_select_customer()
@@ -341,7 +341,7 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._abort_if_unique_id_configured()
             self._chosen_customer = dict(chosen)
             self._api.cust_code = chosen["cust_code"]
-            # 先不要用发现到的姓名去建 entry：它可能是 *继霞 这种打码值。
+            # 先不要用发现到的姓名去建 entry：它可能是 *三 这种打码值。
             # 下一步让用户填完整真名，再用完整姓名校验并落库。
             return await self.async_step_real_name()
 
@@ -376,7 +376,7 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> FlowResult:
         """选择户号后补全户主真名。
 
-        中燃的 getBindGasCustList 可能返回 *继霞 这种打码姓名；月度用气
+        中燃的 getBindGasCustList 可能返回 *三 这种打码姓名；月度用气
         接口的 idNo 需要完整真名，否则列表为空，今年累计和阶梯都会变成 0。
         """
         if self._api is None or self._chosen_customer is None:
@@ -746,7 +746,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             if not errors:
                 if name_changed:
                     data["cust_name"] = new_name
-                    # 配置项标题跟着改，避免界面上一直显示 *继霞
+                    # 配置项标题跟着改，避免界面上一直显示 *三
                     self.hass.config_entries.async_update_entry(
                         self.config_entry, title=f"燃气 {new_name}"
                     )
@@ -777,7 +777,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             description_placeholders={
                 "note": (
                     "凭据留空表示保持不变；accessToken 过期时只需粘贴新值，"
-                    "保存前会先验证。户主姓名如果是 *继霞 这种打码值，"
+                    "保存前会先验证。户主姓名如果是 *三 这种打码值，"
                     "请改成完整真名，否则月度用气和阶梯档位会取不到。"
                 )
             },

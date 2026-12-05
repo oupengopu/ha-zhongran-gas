@@ -79,6 +79,24 @@ def _is_empty_payload(data: Any) -> bool:
     return False
 
 
+def _normalize_month(value: Any) -> str | None:
+    """把 202610 / 2026-10 / 2026/10/24 统一成 YYYYMM。
+
+    服务端不同入口/版本对 recordMonth 的格式不完全一致；只认前 6 位数字
+    会把 2026-10 这类值整行丢掉，导致今年累计和阶梯档位归零。
+    """
+    text = str(value or "").strip()
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if len(digits) < 6:
+        return None
+    month = digits[:6]
+    year = int(month[:4])
+    month_num = int(month[4:6])
+    if not 2000 <= year <= 2100 or not 1 <= month_num <= 12:
+        return None
+    return month
+
+
 class ZhongranGasApi:
     """一个用户的接口封装。"""
 
@@ -474,15 +492,14 @@ class ZhongranGasApi:
         return {"price": price, "tiers": tiers}
 
     # ── ③ 月度用气（methodEncrypt.do）────────────────────────
-    async def get_monthly_usage(
-        self, months: int = 12, now: datetime | None = None
+    async def _query_monthly_range(
+        self, start_m: str, end_m: str
     ) -> list[dict[str, Any]]:
-        # 用调用方传入的时间（HA 配置时区），避免容器是 UTC 时
-        # 月初/跨日的查询窗口整体偏移
-        now = now or datetime.now()
-        end_m = now.strftime("%Y%m")
-        start_m = (now - timedelta(days=365)).strftime("%Y%m")
+        """查询一个不超过 12 个月的区间。
 
+        服务端对跨年超过 1 年的整段查询会静默返回 status=2；拆成自然年
+        分别查询可以避开这个限制。
+        """
         params = {
             "appKey": APP_KEY,
             "custCode": self.cust_code,
@@ -519,17 +536,13 @@ class ZhongranGasApi:
         lst = data.get("payGasCheckList") or []
         rows: list[dict[str, Any]] = []
         for x in lst:
+            if not isinstance(x, dict):
+                continue
+            month = _normalize_month(x.get("recordMonth"))
+            if month is None:
+                _LOGGER.warning("忽略非法抄表月份: %r", x.get("recordMonth"))
+                continue
             try:
-                month = str(x.get("recordMonth") or "")
-                # 下游按 YYYYMM 切片/比较，格式不符的记录直接丢弃，
-                # 避免 seed 里 int() 抛异常拖垮整个刷新
-                if (
-                    len(month) != 6
-                    or not month.isdigit()
-                    or not 1 <= int(month[4:6]) <= 12
-                ):
-                    _LOGGER.warning("忽略非法抄表月份: %r", month)
-                    continue
                 rows.append(
                     {
                         "month": month,
@@ -541,9 +554,50 @@ class ZhongranGasApi:
                 )
             except (TypeError, ValueError):
                 continue
-        # 不依赖服务端返回顺序：最新的月份永远在 rows[0]
-        rows.sort(key=lambda r: r["month"], reverse=True)
         return rows
+
+    async def get_monthly_usage(
+        self, months: int = 12, now: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        # 用调用方传入的时间（HA 配置时区），避免容器是 UTC 时
+        # 月初/跨日的查询窗口整体偏移
+        now = now or datetime.now()
+        current_year = now.year
+        current_end = now.strftime("%Y%m")
+        collected: list[dict[str, Any]] = []
+        current_error: GasApiError | None = None
+
+        # 当前年 + 上一年分别查询；不再发 13 个月以上的整段请求。
+        for year in (current_year, current_year - 1):
+            start_m = f"{year}01"
+            end_m = current_end if year == current_year else f"{year}12"
+            try:
+                year_rows = await self._query_monthly_range(start_m, end_m)
+            except GasApiError as err:
+                if year == current_year:
+                    current_error = err
+                else:
+                    # 上一年失败只影响“近 12 个月”，不能拖累今年的 ytd/档位
+                    _LOGGER.warning("上一年度月度用气查询失败: %s", err)
+                continue
+            collected.extend(year_rows)
+
+        # 当前年查询失败且没有拿到任何今年记录时，必须上抛：
+        # 否则 coordinator 会把 ytd 当成 0，错误地显示第一档 3.29。
+        if current_error is not None and not any(
+            r["month"].startswith(str(current_year)) for r in collected
+        ):
+            raise current_error
+
+        # 同一月份若被两个年度区间重复返回，只保留一条
+        by_month: dict[str, dict[str, Any]] = {}
+        for row in collected:
+            by_month.setdefault(row["month"], row)
+
+        rows = sorted(by_month.values(), key=lambda r: r["month"], reverse=True)
+        # 只保留最近 N 个月，避免“近 12 个月”把上一年整年也算进去
+        limit = max(1, int(months))
+        return rows[:limit]
 
     # ── ④ 停气通知 ───────────────────────────────────────────
     async def get_stop_gas(self) -> dict[str, Any]:

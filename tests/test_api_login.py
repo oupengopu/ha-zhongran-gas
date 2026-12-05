@@ -118,6 +118,12 @@ class SmsLoginApiTest(unittest.IsolatedAsyncioTestCase):
             await api.send_sms_code("13800138000", "0000")
         self.assertIn("图形验证码", str(ctx.exception))
 
+    async def test_http_401_is_auth_error(self) -> None:
+        """HTTP 401/403 必须走重新认证，不能被当成普通连接失败。"""
+        api, _ = self.make_api([FakeResponse(status=401, text="unauthorized")])
+        with self.assertRaises(GasAuthError):
+            await api.get_cust_info()
+
     async def test_send_sms_expired_captcha(self) -> None:
         api, _ = self.make_api(
             [FakeResponse(text='{"status":2,"message":"过期"}')]

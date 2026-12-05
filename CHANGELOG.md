@@ -3,6 +3,14 @@
 本文件按「日期 / 对象 / 原因 / 证据 / 回滚」记录每次会影响运行行为的改动。
 只改文档、注释、测试的提交可以只写一行说明；改接口、配置流程、实体、存储结构必须写全五段。
 
+## 未发布 — 2026-12-06（`v0.3.2-beta.2` 之后）
+
+- **对象**：`custom_components/zhongran_gas/api.py`、`config_flow.py`、`strings.json`、`translations/zh-Hans.json`、`tests/test_api_login.py`。
+- **原因**：重认证短信登录成功后仍沿用旧 `cust_name`；如果旧值是 `*继霞` 这种打码名，重新登录后月度用气/阶梯仍然错。另 `_post_form` / `_post_json` 把 HTTP 401/403 当成普通 `GasApiError`，coordinator 不会触发 HA 的“重新认证”，只会把实体打成不可用。
+- **行为**：短信重认证成功后新增 `reauth_real_name` 步骤，必须填完整真名；`_finish_reauth` 写入 data、清掉 options 里的旧 `cust_name`、同步 entry 标题。HTTP 401/403 改为抛 `GasAuthError`，由 coordinator 触发 `ConfigEntryAuthFailed`，HA 会显示重新认证。
+- **证据**：14 项离线单测（新增 HTTP 401 → `GasAuthError`）、`py_compile`、`ruff`、配置流桩测试（含重认证 → 真名表单、打码名拒绝、真名写入、标题同步）全部通过；真机待验证。
+- **回滚**：`git revert` 本提交；已发布的 `v0.3.2-beta.2` 不包含本改动，可继续使用或回退。
+
 ## 0.3.2-beta.2 — 2026-12-06（测试版）
 
 - **对象**：`custom_components/zhongran_gas/config_flow.py`、`manifest.json`、`strings.json`、`translations/zh-Hans.json`。

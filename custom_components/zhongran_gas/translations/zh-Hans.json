@@ -49,6 +49,13 @@
           "cust_name": "户主真名"
         }
       },
+      "reauth_real_name": {
+        "title": "确认户主真名",
+        "description": "重新登录成功。户号 {cust_code} 当前记录的姓名是：{discovered_name}\n\n月度用气接口需要完整真名；如果是 *继霞 这种打码值，请填写户主全名（不要带 *）。",
+        "data": {
+          "cust_name": "户主真名"
+        }
+      },
       "reauth_mobile": {
         "title": "重新认证",
         "description": "原配置里没有手机号。请输入当时登录「中燃在线」的手机号，后面会用短信验证码重新登录。",

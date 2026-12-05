@@ -266,7 +266,8 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         if not await self._reauth_account_ok():
                             errors["base"] = "account_mismatch"
                         else:
-                            return await self._finish_reauth()
+                            # 重新登录后也补一次真名：旧 entry 可能存的是 *继霞
+                            return await self.async_step_reauth_real_name()
                     else:
                         return await self.async_step_select_customer()
 
@@ -539,7 +540,47 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return False
         return any(item["cust_code"] == cust_code for item in customers)
 
-    async def _finish_reauth(self) -> FlowResult:
+    async def async_step_reauth_real_name(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """重新认证短信登录成功后，补全/确认户主真名。"""
+        assert self._api is not None
+        assert self._reauth_entry is not None
+
+        errors: dict[str, str] = {}
+        current = str(self._reauth_entry.data.get("cust_name") or "")
+        default_name = current if _valid_full_name(current) else ""
+
+        if user_input is not None:
+            name = str(user_input.get("cust_name") or "").strip()
+            if not _valid_full_name(name):
+                errors["base"] = "invalid_cust_name"
+            else:
+                self._api.cust_name = name
+                try:
+                    await self._api.get_cust_info()
+                except GasAuthError as err:
+                    _LOGGER.warning("重新认证真名校验失败（凭据）: %s", err)
+                    errors["base"] = "invalid_auth"
+                except GasApiError as err:
+                    _LOGGER.warning("重新认证真名校验失败（连接）: %s", err)
+                    errors["base"] = "cannot_connect"
+                else:
+                    return await self._finish_reauth(name)
+
+        return self.async_show_form(
+            step_id="reauth_real_name",
+            data_schema=vol.Schema(
+                {vol.Required("cust_name", default=default_name): str}
+            ),
+            errors=errors,
+            description_placeholders={
+                "cust_code": str(self._reauth_entry.data.get("cust_code") or ""),
+                "discovered_name": current or "未返回",
+            },
+        )
+
+    async def _finish_reauth(self, cust_name: str | None = None) -> FlowResult:
         assert self._api is not None
         assert self._reauth_entry is not None
         data = dict(self._reauth_entry.data)
@@ -552,15 +593,21 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "auth_method": "sms",
             }
         )
+        if cust_name:
+            data["cust_name"] = cust_name
         # 旧版本的选项页可能把 token 写进了 options；coordinator 里 options
         # 优先于 data，不清理就会出现“重新认证成功但仍在用旧 token”。
+        # cust_name 同理：options 里的旧打码名会盖住刚补全的真名。
         options = {
             key: value
             for key, value in self._reauth_entry.options.items()
-            if key not in ("access_token", "user_id", "mas", "mobile")
+            if key not in ("access_token", "user_id", "mas", "mobile", "cust_name")
         }
+        update_kwargs: dict[str, Any] = {"data": data, "options": options}
+        if cust_name:
+            update_kwargs["title"] = f"燃气 {cust_name}"
         self.hass.config_entries.async_update_entry(
-            self._reauth_entry, data=data, options=options
+            self._reauth_entry, **update_kwargs
         )
         await self._close_login_api()
         return self.async_abort(reason="reauth_successful")

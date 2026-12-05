@@ -165,6 +165,9 @@ class ZhongranGasApi:
         except (aiohttp.ClientError, TimeoutError) as err:
             raise GasApiError(f"网络错误: {err}") from err
 
+        if status in (401, 403):
+            # 明确是凭据失效/未登录，交给 coordinator 触发 HA 重新认证
+            raise GasAuthError(f"HTTP {status}: {text[:200]}")
         if status >= 400:
             # 网关错误页通常是 HTML，直接解析只会得到“返回不是 JSON”，
             # 真正的状态码信息就丢了，排查时看不出是 502 还是 401
@@ -233,6 +236,8 @@ class ZhongranGasApi:
                 text = await resp.text()
         except (aiohttp.ClientError, TimeoutError) as err:
             raise GasApiError(f"网络错误: {err}") from err
+        if status in (401, 403):
+            raise GasAuthError(f"HTTP {status}: {text[:200]}")
         if status >= 400:
             raise GasApiError(f"HTTP {status}: {text[:200]}")
         try:

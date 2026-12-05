@@ -16,6 +16,28 @@ URL_METHOD_ENCRYPT = f"{BASE}/controller/payfee/methodEncrypt.do"
 URL_STOP_GAS = f"{BASE}/controller/crm/getStopGas.do"
 URL_PAYMENT_LOG = f"{BASE}/crm_controller/payfee/getPaymentLogForHsh"
 
+# ── 手机号 + 短信登录（在线端小程序）──────────────────────
+# 图形验证码 → 发短信 → 短信登录 → 发现已绑定户号
+URL_CAPTCHA = f"{BASE}/controller/merchant/authCode.do"
+URL_SEND_SMS = f"{BASE}/user/sendsms3.do"
+URL_LOGIN_SMS = f"{BASE}/user/xcxMobileUserLogin"
+URL_BIND_CUSTOMERS = f"{BASE}/crm_controller/user/getBindGasCustList"
+URL_CHECK_TOKEN = f"{BASE}/wisdom/auth/checkMasInfo"
+URL_INIT = f"{BASE}/tracking/buriedPointEvent/add"
+
+# 登录返回的 sid 需要加这个前缀，才是完整的 x-mas-app-info
+X_MAS_SID_PREFIX = "aaahg10001/"
+
+# 登录接口按微信小程序请求头走；数据接口仍用上面的 H5 UA
+LOGIN_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 "
+    "MicroMessenger/8.0.73(0x18004927) NetType/WIFI Language/zh_CN"
+)
+LOGIN_REFERER = (
+    "https://servicewechat.com/wx19c4e29f3ef6b4a0/91/page-frame.html"
+)
+
 # ── 签名常量 ──────────────────────────────────────────────
 # 简单签名：md5(custCode + SALT + timeStamp)
 SALT = "yph1234567890"

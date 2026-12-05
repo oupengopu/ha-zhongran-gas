@@ -1,4 +1,4 @@
-"""中国燃气（中燃在线）接口客户端 —— 纯 Python，无第三方依赖。
+"""中国燃气（中燃在线）接口客户端 —— 只依赖 aiohttp。
 
 移植自 Node-RED 流程（已实测跑通），三套不同签名：
   ① 简单签名:  md5(custCode + SALT + timeStamp)
@@ -21,14 +21,23 @@ import aiohttp
 from .const import (
     APP_KEY,
     ENVIR,
-    SIGN_KEY,
+    LOGIN_REFERER,
+    LOGIN_UA,
     SALT,
+    SIGN_KEY,
     UA,
+    URL_BIND_CUSTOMERS,
+    URL_CAPTCHA,
+    URL_CHECK_TOKEN,
     URL_CUST_INFO,
+    URL_INIT,
+    URL_LOGIN_SMS,
     URL_METHOD_ENCRYPT,
     URL_PAYMENT_LOG,
     URL_PRICE_INFO,
+    URL_SEND_SMS,
     URL_STOP_GAS,
+    X_MAS_SID_PREFIX,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,6 +45,14 @@ _LOGGER = logging.getLogger(__name__)
 
 class GasApiError(Exception):
     """接口异常。"""
+
+
+class GasAuthError(GasApiError):
+    """凭据失效（token 过期、未登录、HTTP 401/403）。"""
+
+
+class GasSmsError(GasApiError):
+    """图形验证码或短信验证码流程异常。"""
 
 
 def _is_empty_payload(data: Any) -> bool:
@@ -69,11 +86,11 @@ class ZhongranGasApi:
         self,
         session: aiohttp.ClientSession,
         *,
-        access_token: str,
-        user_id: str,
-        cust_code: str,
-        cust_name: str,
-        mas: str,
+        access_token: str = "",
+        user_id: str = "",
+        cust_code: str = "",
+        cust_name: str = "",
+        mas: str = "",
     ) -> None:
         self._session = session
         self.access_token = access_token
@@ -81,6 +98,25 @@ class ZhongranGasApi:
         self.cust_code = cust_code
         self.cust_name = cust_name
         self.mas = mas
+        # 登录三步（验证码 → 发短信 → 登录）需要真实的 CookieJar；
+        # HA 的共享 session 用 DummyCookieJar，会丢 cookie，所以单独开一个。
+        self._login_session: aiohttp.ClientSession | None = None
+
+    # ── 登录会话 ────────────────────────────────────────────
+    def set_login_session(self, session: aiohttp.ClientSession) -> None:
+        """注入独立登录会话（由调用方负责关闭）。"""
+        self._login_session = session
+
+    def _get_login_session(self) -> aiohttp.ClientSession:
+        if self._login_session is not None and not self._login_session.closed:
+            return self._login_session
+        return self._session
+
+    async def close_login_session(self) -> None:
+        """关闭独立登录会话；共享 session 不会被关闭。"""
+        if self._login_session is not None and not self._login_session.closed:
+            await self._login_session.close()
+        self._login_session = None
 
     # ── 内部工具 ────────────────────────────────────────────
     def _headers(self, form: bool = True) -> dict[str, str]:
@@ -90,10 +126,13 @@ class ZhongranGasApi:
             "Referer": "https://zrds.95007.com/controller/phone/uni/index.html",
             "User-Agent": UA,
             "accessFrom": "h5",
-            "accessToken": self.access_token,
-            "userId": self.user_id,
-            "x-mas-app-info": self.mas,
         }
+        if self.access_token:
+            h["accessToken"] = self.access_token
+        if self.user_id:
+            h["userId"] = self.user_id
+        if self.mas:
+            h["x-mas-app-info"] = self.mas
         if form:
             h["Content-Type"] = "application/x-www-form-urlencoded"
         return h
@@ -105,12 +144,20 @@ class ZhongranGasApi:
     def _simple_sign(self, seed: str, ts: str) -> str:
         return hashlib.md5(f"{seed}{SALT}{ts}".encode()).hexdigest()
 
-    async def _post_form(self, url: str, data: dict[str, Any]) -> dict[str, Any]:
+    async def _post_form(
+        self,
+        url: str,
+        data: dict[str, Any],
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        request_headers = self._headers()
+        if headers:
+            request_headers.update(headers)
         try:
             async with self._session.post(
                 url,
                 data=data,
-                headers=self._headers(),
+                headers=request_headers,
                 timeout=aiohttp.ClientTimeout(total=30),
             ) as resp:
                 status = resp.status
@@ -124,9 +171,243 @@ class ZhongranGasApi:
             raise GasApiError(f"HTTP {status}: {text[:200]}")
 
         try:
+            j = json.loads(text)
+        except (ValueError, TypeError) as err:
+            raise GasApiError(f"返回不是 JSON: {text[:200]}") from err
+
+        # 统一把“认证失败/token 失效”翻译成 GasAuthError，让协调器能触发
+        # HA 的重新认证，而不是简单地把所有实体打成 unavailable。
+        message = str(j.get("message") or j.get("msg") or "")
+        if str(j.get("status")) == "255":
+            raise GasAuthError(f"认证失败: {message or 'token 失效'}")
+        if message and "token" in message.lower() and "有效" not in message:
+            raise GasAuthError(f"认证失败: {message}")
+        if "登录" in message and "成功" not in message:
+            raise GasAuthError(f"认证失败: {message}")
+        return j
+
+    async def _post_login_form(
+        self, url: str, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        """登录接口专用：微信小程序 Referer + 独立 CookieJar。"""
+        session = self._get_login_session()
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "*/*",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "User-Agent": LOGIN_UA,
+            "Referer": LOGIN_REFERER,
+            "platform": "mp-weixin",
+        }
+        try:
+            async with session.post(
+                url,
+                data=data,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                status = resp.status
+                text = await resp.text()
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise GasApiError(f"网络错误: {err}") from err
+        if status >= 400:
+            raise GasApiError(f"HTTP {status}: {text[:200]}")
+        try:
             return json.loads(text)
         except (ValueError, TypeError) as err:
             raise GasApiError(f"返回不是 JSON: {text[:200]}") from err
+
+    async def _post_json(
+        self, url: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        headers = self._headers(form=False)
+        headers["Content-Type"] = "application/json"
+        try:
+            async with self._session.post(
+                url,
+                json=payload,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                status = resp.status
+                text = await resp.text()
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise GasApiError(f"网络错误: {err}") from err
+        if status >= 400:
+            raise GasApiError(f"HTTP {status}: {text[:200]}")
+        try:
+            return json.loads(text)
+        except (ValueError, TypeError) as err:
+            raise GasApiError(f"返回不是 JSON: {text[:200]}") from err
+
+    # ── 手机号 + 短信登录 ────────────────────────────────────
+    def get_captcha_url(self, mobile: str) -> str:
+        """图形验证码地址；同一登录会话内必须保持一致。"""
+        return f"{URL_CAPTCHA}?flag={mobile}&tn={self._ts()}"
+
+    async def fetch_captcha_image(self, mobile: str) -> bytes:
+        """下载图形验证码图片（PNG/JPEG 都可能）。"""
+        url = self.get_captcha_url(mobile)
+        headers = {
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "User-Agent": LOGIN_UA,
+            "Referer": LOGIN_REFERER,
+            "platform": "mp-weixin",
+        }
+        session = self._get_login_session()
+        try:
+            async with session.get(
+                url,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                status = resp.status
+                content_type = resp.headers.get("Content-Type", "")
+                body = await resp.read()
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise GasSmsError(f"获取图形验证码失败: {err}") from err
+        if status >= 400:
+            raise GasSmsError(f"获取图形验证码失败: HTTP {status}")
+        if not body or "image" not in content_type.lower():
+            raise GasSmsError("获取图形验证码失败: 返回不是图片")
+        return body
+
+    async def send_sms_code(self, mobile: str, captcha: str) -> dict[str, Any]:
+        """提交图形验证码，触发短信发送。"""
+        j = await self._post_login_form(
+            URL_SEND_SMS,
+            {
+                "codeKey": mobile,
+                "codeKeyValue": captcha,
+                "mobile": mobile,
+            },
+        )
+        status = str(j.get("status"))
+        message = str(j.get("message") or j.get("msg") or "")
+        if status == "2":
+            raise GasSmsError("图形验证码已过期，请重新获取")
+        if status not in ("0", "1") and "成功" not in message:
+            raise GasSmsError(message or "短信发送失败")
+        return j
+
+    async def login_with_sms(self, mobile: str, sms_code: str) -> dict[str, Any]:
+        """短信验证码登录，成功后写入 access_token / userId / mas。"""
+        j = await self._post_login_form(
+            URL_LOGIN_SMS,
+            {
+                "mobile": mobile,
+                "code": sms_code,
+                "channelType": "6",
+                "openId": "",
+                "unionId": "",
+            },
+        )
+        status = str(j.get("status"))
+        message = str(j.get("message") or j.get("msg") or "")
+        if status == "2":
+            raise GasAuthError("短信验证码已过期，请重新获取")
+        if status == "-1":
+            raise GasAuthError(message or "短信验证码不正确")
+        if status not in ("0", "1") and "成功" not in message:
+            raise GasAuthError(message or "登录失败")
+
+        data = j.get("data") if isinstance(j.get("data"), dict) else {}
+        user_info = data.get("data") if isinstance(data.get("data"), dict) else data
+        mas_token = (
+            data.get("masToken")
+            or user_info.get("masToken")
+            or j.get("masToken")
+        )
+        sid = data.get("sid") or user_info.get("sid") or j.get("sid")
+        user_id = (
+            user_info.get("id")
+            or data.get("id")
+            or j.get("id")
+        )
+        if not mas_token:
+            raise GasAuthError(message or "登录失败：没有返回 masToken")
+        if not user_id:
+            raise GasAuthError("登录成功但缺少 userId，无法查询户号")
+
+        self.access_token = str(mas_token)
+        self.user_id = str(user_id)
+        if sid:
+            sid_text = str(sid)
+            self.mas = (
+                sid_text
+                if sid_text.startswith(X_MAS_SID_PREFIX)
+                else f"{X_MAS_SID_PREFIX}{sid_text}"
+            )
+        else:
+            self.mas = ""
+        return j
+
+    async def get_bind_customers(self) -> list[dict[str, str]]:
+        """查询当前账号已绑定的燃气户号。"""
+        if not self.user_id:
+            raise GasAuthError("缺少 userId，请先登录")
+        ts = self._ts()
+        j = await self._post_form(
+            URL_BIND_CUSTOMERS,
+            {
+                "userId": self.user_id,
+                "state": "1",
+                "timeStamp": ts,
+                "signature": self._simple_sign(self.user_id, ts),
+            },
+            headers={"userId": self.user_id},
+        )
+        raw = j.get("data")
+        if raw is None:
+            if str(j.get("status")) not in ("0", "1", "200"):
+                raise GasApiError(f"户号查询失败: {j.get('message')}")
+            return []
+        if isinstance(raw, dict):
+            raw = [raw]
+        if not isinstance(raw, list):
+            raise GasApiError(f"户号查询失败: {j.get('message')}")
+        customers: list[dict[str, str]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            code = item.get("custCode") or item.get("custCodeNew")
+            name = item.get("custName") or ""
+            if code:
+                customers.append(
+                    {"cust_code": str(code), "cust_name": str(name)}
+                )
+        return customers
+
+    async def init_request(self, user_id: str | None = None) -> bool:
+        """发一次小程序埋点初始化请求（对齐参考实现，失败可忽略）。"""
+        data = {
+            "appUseType": "0",
+            "clickType": "10",
+            "eventType": "1",
+            "channelType": "6",
+            "userId": user_id or self.user_id,
+        }
+        try:
+            result = await self._post_form(URL_INIT, data)
+        except GasApiError as err:
+            _LOGGER.debug("初始化埋点失败（忽略）: %s", err)
+            return False
+        return str(result.get("status")) in ("0", "1")
+
+    async def check_token(self) -> dict[str, Any]:
+        """校验当前 mas token 是否仍然有效。"""
+        j = await self._post_json(URL_CHECK_TOKEN, {})
+        message = str(j.get("message") or j.get("msg") or "")
+        if str(j.get("status")) == "255":
+            raise GasAuthError(message or "token 已失效")
+        if "无效" in message or "失效" in message:
+            raise GasAuthError(message)
+        if "有效" in message:
+            return j
+        if str(j.get("status")) in ("0", "1", "200"):
+            return j
+        raise GasAuthError(message or "token 已失效")
 
     # ── ① 账户信息 ───────────────────────────────────────────
     async def get_cust_info(self) -> dict[str, Any]:
@@ -141,8 +422,11 @@ class ZhongranGasApi:
         if str(j.get("status")) != "1" or not isinstance(j.get("data"), dict):
             raise GasApiError(f"账户查询失败: {j.get('message')}")
         d = j["data"]
+        balance = d.get("newCountMoney")
+        if balance in (None, ""):
+            balance = d.get("countMoney") or d.get("balance")
         return {
-            "balance": d.get("newCountMoney"),
+            "balance": balance,
             "owe": d.get("oweMoney") or "0",
             "reading": d.get("lastRecord"),
             "reading_time": d.get("lastRecordTime"),

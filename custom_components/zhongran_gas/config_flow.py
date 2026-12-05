@@ -1,38 +1,50 @@
-"""配置流程：UI 里填 token / 户号 / 姓名 / mas。"""
+"""配置流程：手机号 + 短信验证码登录，或 Token 导入。
+
+短信登录链路（在线端小程序）：
+  图形验证码 → sendsms3.do 发短信 → xcxMobileUserLogin 登录
+  → getBindGasCustList 发现户号 → 用户号做一次 getCustInfo 校验 → 建 entry
+
+Token 导入保留给在线端抓包和旧配置：缴费端（pay）的请求头/字段映射
+本集成没有适配，缴费端请用参考项目 yahooor/zr-gas-ha。
+"""
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
+import time
+from pathlib import Path
 from typing import Any
 
+import aiohttp
 import voluptuous as vol
-
 from homeassistant import config_entries
-from homeassistant.data_entry_flow import FlowResult
+from homeassistant.data_entry_flow import FlowResult, FlowResultType
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .api import GasApiError, ZhongranGasApi
+from .api import GasApiError, GasAuthError, GasSmsError, ZhongranGasApi
 from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
 )
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 _LOGGER = logging.getLogger(__name__)
 
-
-def _looks_like_auth_error(msg: str) -> bool:
-    """从接口错误文案判断是不是凭据问题。
-
-    服务端换文案时会退化成 cannot_connect，只影响提示分类，不影响功能。
-    """
-    low = msg.lower()
-    if "token" in low or "auth" in low:
-        return True
-    return "登录" in msg or "鉴权" in msg
+_MOBILE_RE = re.compile(r"^1[3-9]\d{9}$")
+_CAPTCHA_DIR = "zhongran_gas_captcha"
 
 
-STEP_USER_SCHEMA = vol.Schema(
+def _normalize_mobile(value: Any) -> str:
+    return re.sub(r"[\s-]", "", str(value or ""))
+
+
+def _valid_mobile(value: str) -> bool:
+    return bool(_MOBILE_RE.fullmatch(value))
+
+
+STEP_TOKEN_SCHEMA = vol.Schema(
     {
         vol.Required("access_token"): str,
         vol.Required("user_id"): str,
@@ -45,19 +57,71 @@ STEP_USER_SCHEMA = vol.Schema(
     }
 )
 
+STEP_CAPTCHA_SCHEMA = vol.Schema({vol.Required("captcha"): str})
+STEP_SMS_SCHEMA = vol.Schema({vol.Required("sms_code"): str})
+
 
 class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """首次添加。"""
+    """首次添加：短信登录 / Token 导入。"""
 
     VERSION = 1
 
+    def __init__(self) -> None:
+        self._api: ZhongranGasApi | None = None
+        self._mobile = ""
+        self._customers: list[dict[str, str]] = []
+        self._reauth_entry: config_entries.ConfigEntry | None = None
+
+    # ── 首次添加 ────────────────────────────────────────────
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            # 唯一性：同一个户号只能加一次
+            method = str(user_input.get("auth_method") or "sms")
+            if method == "token":
+                await self._close_login_api()
+                return await self.async_step_token()
+
+            mobile = _normalize_mobile(user_input.get("mobile"))
+            if not _valid_mobile(mobile):
+                errors["base"] = "invalid_mobile"
+            else:
+                self._mobile = mobile
+                await self._ensure_login_api()
+                return await self.async_step_captcha()
+
+        return self.async_show_form(
+            step_id="user",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        "auth_method", default="sms"
+                    ): vol.In(
+                        {
+                            "sms": "手机号 + 短信验证码",
+                            "token": "Token 导入",
+                        }
+                    ),
+                    vol.Optional("mobile", default=self._mobile): str,
+                }
+            ),
+            errors=errors,
+            description_placeholders={
+                "howto": (
+                    "推荐用手机号 + 短信验证码（在线端）。"
+                    "Token 导入用于在线端抓包或旧配置；缴费端（pay）本集成未适配。"
+                )
+            },
+        )
+
+    async def async_step_token(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
             await self.async_set_unique_id(user_input["cust_code"])
             self._abort_if_unique_id_configured()
 
@@ -70,28 +134,418 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 mas=user_input["mas"],
             )
             try:
-                info = await api.get_cust_info()
+                await api.get_cust_info()
+            except GasAuthError as err:
+                _LOGGER.warning("Token 验证失败（凭据）: %s", err)
+                errors["base"] = "invalid_auth"
             except GasApiError as err:
-                _LOGGER.warning("验证失败: %s", err)
-                errors["base"] = (
-                    "invalid_auth"
-                    if _looks_like_auth_error(str(err))
-                    else "cannot_connect"
-                )
+                _LOGGER.warning("Token 验证失败（连接）: %s", err)
+                errors["base"] = "cannot_connect"
             else:
-                # 标题不要带余额 —— 否则 entity_id 会变成
-                # sensor.ran_qi_mou_ji_xia_yu_e_180_07_xxx 这种拼音串
                 title = f"燃气 {user_input['cust_name']}"
-                return self.async_create_entry(title=title, data=user_input)
+                data = {**user_input, "auth_method": "token"}
+                return self.async_create_entry(title=title, data=data)
 
         return self.async_show_form(
-            step_id="user",
-            data_schema=STEP_USER_SCHEMA,
+            step_id="token",
+            data_schema=STEP_TOKEN_SCHEMA,
             errors=errors,
             description_placeholders={
                 "howto": "用抓包工具从「中燃在线」小程序抄这几个值"
             },
         )
+
+    # ── 短信登录：图形验证码 ────────────────────────────────
+    async def async_step_captcha(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if self._api is None or not self._mobile:
+            return await self.async_step_user()
+
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            captcha = str(user_input.get("captcha") or "").strip()
+            if len(captcha) < 4 or not captcha.isalnum():
+                errors["base"] = "invalid_captcha"
+            else:
+                try:
+                    await self._api.send_sms_code(self._mobile, captcha)
+                except GasSmsError as err:
+                    _LOGGER.warning("发送短信验证码失败: %s", err)
+                    errors["base"] = "sms_send_failed"
+                except GasApiError as err:
+                    _LOGGER.warning("发送短信验证码异常: %s", err)
+                    errors["base"] = "cannot_connect"
+                else:
+                    return await self.async_step_sms_code()
+
+        placeholders = await self._captcha_placeholders()
+        return self.async_show_form(
+            step_id="captcha",
+            data_schema=STEP_CAPTCHA_SCHEMA,
+            errors=errors,
+            description_placeholders=placeholders,
+        )
+
+    async def _captcha_placeholders(self) -> dict[str, str]:
+        """把验证码图片落到 /local，避免用户浏览器和 HA 容器拿不到同一 cookie。"""
+        assert self._api is not None
+        try:
+            image = await self._api.fetch_captcha_image(self._mobile)
+        except GasSmsError as err:
+            _LOGGER.warning("图形验证码下载失败: %s", err)
+            # 不能把 authCode.do 直接给浏览器：那会新建一个会话，
+            # 图片看到的是新验证码，提交时用的却是 HA 会话里的旧验证码。
+            return {
+                "link_left": "",
+                "link_right": "",
+                "mobile": self._mobile,
+                "captcha_note": "图片获取失败，请直接点“提交”重试；如果一直失败，检查 HA 到 zrds.95007.com 的网络。",
+            }
+
+        directory = Path(self.hass.config.path("www", _CAPTCHA_DIR))
+        try:
+            await self.hass.async_add_executor_job(
+                lambda: directory.mkdir(parents=True, exist_ok=True)
+            )
+            # 文件名只用手机号的哈希，不在 URL 里暴露明文号码
+            # 服务端有时返回 PNG、有时 JPEG，按文件头选扩展名，避免 /local 的 MIME 错
+            suffix = ".png" if image.startswith(b"\x89PNG") else ".jpg"
+            name = hashlib.sha256(self._mobile.encode()).hexdigest()[:16] + suffix
+            path = directory / name
+            await self.hass.async_add_executor_job(path.write_bytes, image)
+        except OSError as err:
+            _LOGGER.warning("图形验证码保存失败: %s", err)
+            return {
+                "link_left": "",
+                "link_right": "",
+                "mobile": self._mobile,
+                "captcha_note": "验证码图片保存失败，请检查 HA 的 www 目录权限；也可以直接提交一次重新获取。",
+            }
+        url = f"/local/{_CAPTCHA_DIR}/{name}?v={int(time.time())}"
+        return {
+            "link_left": f'<a href="{url}" target="_blank">',
+            "link_right": "</a>",
+            "mobile": self._mobile,
+            "captcha_note": "看不清可以提交一次，系统会换一张新图",
+        }
+
+    # ── 短信登录：短信验证码 ────────────────────────────────
+    async def async_step_sms_code(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if self._api is None or not self._mobile:
+            return await self.async_step_user()
+
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            code = str(user_input.get("sms_code") or "").strip()
+            if not (4 <= len(code) <= 8 and code.isdigit()):
+                errors["base"] = "invalid_sms_code"
+            else:
+                try:
+                    await self._api.login_with_sms(self._mobile, code)
+                except GasAuthError as err:
+                    _LOGGER.warning("短信登录失败: %s", err)
+                    errors["base"] = "invalid_sms_code"
+                except GasApiError as err:
+                    _LOGGER.warning("短信登录异常: %s", err)
+                    errors["base"] = "cannot_connect"
+                else:
+                    if self._reauth_entry is not None:
+                        if not await self._reauth_account_ok():
+                            errors["base"] = "account_mismatch"
+                        else:
+                            return await self._finish_reauth()
+                    else:
+                        return await self.async_step_select_customer()
+
+        return self.async_show_form(
+            step_id="sms_code",
+            data_schema=STEP_SMS_SCHEMA,
+            errors=errors,
+            description_placeholders={"mobile": self._mobile},
+        )
+
+    # ── 短信登录：选择户号 ──────────────────────────────────
+    async def async_step_select_customer(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if self._api is None:
+            return await self.async_step_user()
+
+        errors: dict[str, str] = {}
+        if not self._customers:
+            # 对齐小程序真实行为：先发一次埋点初始化，失败不影响户号查询
+            await self._api.init_request()
+            try:
+                self._customers = await self._api.get_bind_customers()
+            except GasAuthError as err:
+                _LOGGER.warning("查询绑定户号失败（凭据）: %s", err)
+                errors["base"] = "invalid_auth"
+            except GasApiError as err:
+                _LOGGER.warning("查询绑定户号失败（连接）: %s", err)
+                errors["base"] = "cannot_connect"
+            if not errors and not self._customers:
+                errors["base"] = "no_accounts"
+
+        chosen: dict[str, str] | None = None
+        if self._customers and len(self._customers) == 1:
+            chosen = self._customers[0]
+        elif self._customers and user_input is not None:
+            code = str(user_input.get("customer") or "")
+            chosen = next(
+                (
+                    item
+                    for item in self._customers
+                    if item["cust_code"] == code
+                ),
+                None,
+            )
+            if chosen is None:
+                errors["base"] = "invalid_customer"
+
+        if chosen is not None:
+            await self.async_set_unique_id(chosen["cust_code"])
+            self._abort_if_unique_id_configured()
+            self._api.cust_code = chosen["cust_code"]
+            self._api.cust_name = chosen["cust_name"]
+            try:
+                await self._api.get_cust_info()
+            except GasAuthError as err:
+                _LOGGER.warning("户号校验失败（凭据）: %s", err)
+                errors["base"] = "invalid_auth"
+            except GasApiError as err:
+                _LOGGER.warning("户号校验失败（连接）: %s", err)
+                errors["base"] = "cannot_connect"
+            else:
+                return await self._create_entry(chosen)
+
+        if len(self._customers) > 1:
+            schema = vol.Schema(
+                {
+                    vol.Required("customer"): vol.In(
+                        {
+                            item["cust_code"]: (
+                                f"{item['cust_name']}（{item['cust_code']}）"
+                            )
+                            for item in self._customers
+                        }
+                    )
+                }
+            )
+        else:
+            # 单户号自动选中；只有校验失败才回到这里，给一个“重试”提交键
+            schema = vol.Schema({})
+
+        return self.async_show_form(
+            step_id="select_customer",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={
+                "count": str(len(self._customers)),
+            },
+        )
+
+    async def _create_entry(self, customer: dict[str, str]) -> FlowResult:
+        assert self._api is not None
+        data = {
+            "access_token": self._api.access_token,
+            "user_id": self._api.user_id,
+            "cust_code": customer["cust_code"],
+            "cust_name": customer["cust_name"],
+            "mas": self._api.mas,
+            "mobile": self._mobile,
+            "auth_method": "sms",
+        }
+        title = f"燃气 {customer['cust_name']}"
+        await self._close_login_api()
+        return self.async_create_entry(
+            title=title,
+            data=data,
+            options={"scan_interval": DEFAULT_SCAN_INTERVAL},
+        )
+
+    # ── 重新认证 ────────────────────────────────────────────
+    async def async_step_reauth(self, entry_data: dict[str, Any]) -> FlowResult:
+        entry_id = self.context.get("entry_id")
+        entry = (
+            self.hass.config_entries.async_get_entry(entry_id)
+            if entry_id
+            else None
+        )
+        if entry is None:
+            return self.async_abort(reason="reauth_entry_missing")
+
+        self._reauth_entry = entry
+        self._mobile = _normalize_mobile(entry_data.get("mobile"))
+        # 旧版本没有 auth_method；没有手机号的旧 entry 默认按 Token 导入处理，
+        # 避免把缴费端/老用户强行推去走短信。
+        method = str(entry_data.get("auth_method") or "token")
+        if method == "token":
+            return await self.async_step_reauth_token()
+
+        await self._ensure_login_api(entry_data)
+        if not self._mobile:
+            return await self.async_step_reauth_mobile()
+        return await self.async_step_captcha()
+
+    async def async_step_reauth_token(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Token 导入账号重新认证：不强制手机号，也不碰短信接口。"""
+        assert self._reauth_entry is not None
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            access_token = str(user_input.get("access_token") or "").strip()
+            user_id = str(user_input.get("user_id") or "").strip()
+            mas = str(user_input.get("mas") or "").strip()
+            if not access_token or not user_id:
+                errors["base"] = "token_required"
+            else:
+                old = self._reauth_entry.data
+                api = ZhongranGasApi(
+                    async_get_clientsession(self.hass),
+                    access_token=access_token,
+                    user_id=user_id,
+                    cust_code=str(old.get("cust_code") or ""),
+                    cust_name=str(old.get("cust_name") or ""),
+                    mas=mas or str(old.get("mas") or ""),
+                )
+                try:
+                    await api.get_cust_info()
+                except GasAuthError as err:
+                    _LOGGER.warning("Token 重新认证失败（凭据）: %s", err)
+                    errors["base"] = "invalid_auth"
+                except GasApiError as err:
+                    _LOGGER.warning("Token 重新认证失败（连接）: %s", err)
+                    errors["base"] = "cannot_connect"
+                else:
+                    data = {
+                        **old,
+                        "access_token": access_token,
+                        "user_id": user_id,
+                        "mas": mas or str(old.get("mas") or ""),
+                        "auth_method": "token",
+                    }
+                    options = {
+                        key: value
+                        for key, value in self._reauth_entry.options.items()
+                        if key not in ("access_token", "user_id", "mas", "mobile")
+                    }
+                    self.hass.config_entries.async_update_entry(
+                        self._reauth_entry, data=data, options=options
+                    )
+                    return self.async_abort(reason="reauth_successful")
+
+        return self.async_show_form(
+            step_id="reauth_token",
+            data_schema=vol.Schema(
+                {
+                    vol.Required("access_token"): str,
+                    vol.Required("user_id"): str,
+                    vol.Optional("mas", default=""): str,
+                }
+            ),
+            errors=errors,
+            description_placeholders={
+                "cust_code": str(
+                    self._reauth_entry.data.get("cust_code") or ""
+                ),
+            },
+        )
+
+    async def async_step_reauth_mobile(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            mobile = _normalize_mobile(user_input.get("mobile"))
+            if not _valid_mobile(mobile):
+                errors["base"] = "invalid_mobile"
+            else:
+                self._mobile = mobile
+                return await self.async_step_captcha()
+
+        return self.async_show_form(
+            step_id="reauth_mobile",
+            data_schema=vol.Schema(
+                {vol.Required("mobile", default=self._mobile): str}
+            ),
+            errors=errors,
+            description_placeholders={},
+        )
+
+    async def _reauth_account_ok(self) -> bool:
+        """重新认证后确认新账号仍绑定了原户号，防止换错手机号。"""
+        assert self._api is not None
+        assert self._reauth_entry is not None
+        cust_code = str(self._reauth_entry.data.get("cust_code") or "")
+        if not cust_code:
+            return True
+        try:
+            customers = await self._api.get_bind_customers()
+        except GasApiError as err:
+            _LOGGER.warning("重新认证后查询绑定户号失败: %s", err)
+            return False
+        return any(item["cust_code"] == cust_code for item in customers)
+
+    async def _finish_reauth(self) -> FlowResult:
+        assert self._api is not None
+        assert self._reauth_entry is not None
+        data = dict(self._reauth_entry.data)
+        data.update(
+            {
+                "access_token": self._api.access_token,
+                "user_id": self._api.user_id,
+                "mas": self._api.mas,
+                "mobile": self._mobile,
+                "auth_method": "sms",
+            }
+        )
+        # 旧版本的选项页可能把 token 写进了 options；coordinator 里 options
+        # 优先于 data，不清理就会出现“重新认证成功但仍在用旧 token”。
+        options = {
+            key: value
+            for key, value in self._reauth_entry.options.items()
+            if key not in ("access_token", "user_id", "mas", "mobile")
+        }
+        self.hass.config_entries.async_update_entry(
+            self._reauth_entry, data=data, options=options
+        )
+        await self._close_login_api()
+        return self.async_abort(reason="reauth_successful")
+
+    # ── 登录会话生命周期 ────────────────────────────────────
+    async def _ensure_login_api(
+        self, entry_data: dict[str, Any] | None = None
+    ) -> None:
+        if self._api is not None:
+            return
+        data = entry_data or {}
+        self._api = ZhongranGasApi(
+            async_get_clientsession(self.hass),
+            access_token=str(data.get("access_token") or ""),
+            user_id=str(data.get("user_id") or ""),
+            cust_code=str(data.get("cust_code") or ""),
+            cust_name=str(data.get("cust_name") or ""),
+            mas=str(data.get("mas") or ""),
+        )
+        # HA 共享 session 用 DummyCookieJar，登录三步需要真实 cookie
+        self._api.set_login_session(
+            aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True))
+        )
+
+    async def _close_login_api(self) -> None:
+        if self._api is not None:
+            await self._api.close_login_session()
+            self._api = None
+
+    async def async_finish_flow(self, flow: Any, result: FlowResult) -> FlowResult:
+        if self._api is not None and result.get("type") != FlowResultType.CREATE_ENTRY:
+            await self._close_login_api()
+        return result
 
     @staticmethod
     def async_get_options_flow(
@@ -138,13 +592,12 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 )
                 try:
                     await api.get_cust_info()
+                except GasAuthError as err:
+                    _LOGGER.warning("新凭据验证失败（凭据）: %s", err)
+                    errors["base"] = "invalid_auth"
                 except GasApiError as err:
-                    _LOGGER.warning("新凭据验证失败: %s", err)
-                    errors["base"] = (
-                        "invalid_auth"
-                        if _looks_like_auth_error(str(err))
-                        else "cannot_connect"
-                    )
+                    _LOGGER.warning("新凭据验证失败（连接）: %s", err)
+                    errors["base"] = "cannot_connect"
 
             if not errors:
                 return self.async_create_entry(title="", data=data)
@@ -166,7 +619,10 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             ),
             errors=errors,
             description_placeholders={
-                "note": "凭据留空表示保持不变；accessToken 过期时只需粘贴新值，保存前会先验证"
+                "note": (
+                    "凭据留空表示保持不变；accessToken 过期时只需粘贴新值，"
+                    "保存前会先验证。手机号变更请等 token 失效后走重新认证。"
+                )
             },
         )
 

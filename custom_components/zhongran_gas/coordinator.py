@@ -8,12 +8,13 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from .api import GasApiError, ZhongranGasApi
+from .api import GasApiError, GasAuthError, ZhongranGasApi
 from .const import DEFAULT_SCAN_INTERVAL, DEFAULT_TIERS, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -141,6 +142,9 @@ class GasCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # 只有账户信息是必需的：拿不到余额，其他派生值全都没有意义。
         try:
             info = await self.api.get_cust_info()
+        except GasAuthError as err:
+            # 让 HA 弹“重新认证”，走短信登录而不是把实体全打成 unavailable
+            raise ConfigEntryAuthFailed(str(err)) from err
         except GasApiError as err:
             raise UpdateFailed(str(err)) from err
 

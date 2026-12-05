@@ -65,10 +65,10 @@
       },
       "reauth_token": {
         "title": "重新认证 - Token 导入",
-        "description": "原配置是 Token 导入（户号 {cust_code}）。请粘贴新的 accessToken / userId；mas 不填则保留旧值。缴费端 Token 本集成未适配。",
+        "description": "原配置是 Token 导入（户号 {cust_code}）。只需粘贴新的 accessToken；userId 和 mas 留空则沿用原值。缴费端 Token 本集成未适配。",
         "data": {
-          "access_token": "accessToken",
-          "user_id": "userId",
+          "access_token": "新 accessToken（必填）",
+          "user_id": "新 userId（留空不变）",
           "mas": "x-mas-app-info（留空不变）"
         }
       }
@@ -84,7 +84,7 @@
       "invalid_customer": "请选择列表里的燃气户号",
       "invalid_cust_name": "请填写完整户主姓名，不能是 * 开头的打码值",
       "account_mismatch": "登录成功，但这个手机号查不到原来的户号，请确认手机号是否属于原账户",
-      "token_required": "accessToken 和 userId 都是必填项"
+      "token_required": "accessToken 必填；原配置缺少 userId 时也需补填 userId"
     },
     "abort": {
       "already_configured": "这个户号已经添加过了",
@@ -109,7 +109,8 @@
     "error": {
       "cannot_connect": "连接失败，新凭据未保存，检查网络或参数",
       "invalid_auth": "accessToken 无效，新凭据未保存，请重新抓取",
-      "invalid_cust_name": "请填写完整户主姓名，不能是 * 开头的打码值"
+      "invalid_cust_name": "请填写完整户主姓名，不能是 * 开头的打码值",
+      "monthly_name_mismatch": "账户查询成功，但用该真名查不到近 12 个月月度用气。请核对真名；修改未保存"
     }
   }
 }

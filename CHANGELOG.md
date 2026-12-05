@@ -3,6 +3,17 @@
 本文件按「日期 / 对象 / 原因 / 证据 / 回滚」记录每次会影响运行行为的改动。
 只改文档、注释、测试的提交可以只写一行说明；改接口、配置流程、实体、存储结构必须写全五段。
 
+## 未发布 — 2026-12-06（三项配置流修复）
+
+- **对象**：`custom_components/zhongran_gas/config_flow.py`、`strings.json`、`translations/zh-Hans.json`；README 同步说明。不改版本号、实体 ID、日用量或阶梯算法。
+- **原因**：用户讨论后指定修复第 3、2、4 项：选项页改真名只验账户接口，仍可能保存一个让月度列表为空的错误真名；Token 重新认证强制重填 userId/mas 不方便；图形验证码写入 `/local` 后没有清理。
+- **行为**：
+  1. 选项页修改真名时，在 `get_cust_info()` 成功后继续调用 `get_monthly_usage()`；近 12 个月列表为空则报 `monthly_name_mismatch`，不保存新姓名、不改标题。
+  2. Token 重新认证只强制填写新 `accessToken`；userId/mas 留空时从 data + options 合并后的有效旧配置继承，成功后清理 options 里的旧凭据。
+  3. 短信发送成功后立即删除本手机号的 PNG/JPEG 验证码；重新获取和配置流结束时也清理，关闭独立登录会话。
+- **证据**：14 项 API 离线单测通过；`py_compile` 通过；改动文件 `ruff check` 通过；两份翻译 JSON 解析且内容一致；配置流冒烟测试通过，新增覆盖「短信后验证码文件删除」「只填 accessToken 并继承 options 的 userId/mas」「月度列表为空时拒绝改真名」。全仓 Ruff 另有 `__init__.py` 未使用导入和 `sensor.py` 导入路径两个原有问题，本次未改。真实 HA 流程仍待用户测试。
+- **回滚**：`git revert` 本提交；配置 entry 和存储结构均未改变，不需要数据迁移。
+
 ## 未发布 — 2026-12-06（文档修正）
 
 - **对象**：`README.md`。

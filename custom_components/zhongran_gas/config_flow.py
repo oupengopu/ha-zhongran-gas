@@ -19,7 +19,7 @@ from typing import Any
 import aiohttp
 import voluptuous as vol
 from homeassistant import config_entries
-from homeassistant.data_entry_flow import FlowResult, FlowResultType
+from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import GasApiError, GasAuthError, GasSmsError, ZhongranGasApi
@@ -187,6 +187,8 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     _LOGGER.warning("发送短信验证码异常: %s", err)
                     errors["base"] = "cannot_connect"
                 else:
+                    # 图形验证码已被短信发送接口消费，不再需要公开访问。
+                    await self._cleanup_captcha()
                     return await self.async_step_sms_code()
 
         placeholders = await self._captcha_placeholders()
@@ -200,6 +202,8 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def _captcha_placeholders(self) -> dict[str, str]:
         """把验证码图片落到 /local，避免用户浏览器和 HA 容器拿不到同一 cookie。"""
         assert self._api is not None
+        # 重试前删掉上一张图，避免失败后留下长期可访问的 /local 文件。
+        await self._cleanup_captcha()
         try:
             image = await self._api.fetch_captcha_image(self._mobile)
         except GasSmsError as err:
@@ -239,6 +243,22 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             "mobile": self._mobile,
             "captcha_note": "看不清可以提交一次，系统会换一张新图",
         }
+
+    async def _cleanup_captcha(self) -> None:
+        """删除本手机号在 /local 下的验证码图，避免图片永久公开残留。"""
+        if not self._mobile:
+            return
+        directory = Path(self.hass.config.path("www", _CAPTCHA_DIR))
+        stem = hashlib.sha256(self._mobile.encode()).hexdigest()[:16]
+        for suffix in (".png", ".jpg"):
+            path = directory / f"{stem}{suffix}"
+            try:
+                await self.hass.async_add_executor_job(
+                    lambda path=path: path.unlink(missing_ok=True)
+                )
+            except OSError as err:
+                # 清理失败不应阻断登录；记录路径但不记录手机号或验证码。
+                _LOGGER.warning("图形验证码清理失败 %s: %s", path, err)
 
     # ── 短信登录：短信验证码 ────────────────────────────────
     async def async_step_sms_code(
@@ -447,20 +467,29 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            # options 可能盖过 data；留空沿用旧值时必须读同一份有效配置，
+            # 否则会把 coordinator 实际使用的 userId/mas 意外换掉。
+            old = {
+                **self._reauth_entry.data,
+                **self._reauth_entry.options,
+            }
             access_token = str(user_input.get("access_token") or "").strip()
-            user_id = str(user_input.get("user_id") or "").strip()
-            mas = str(user_input.get("mas") or "").strip()
+            user_id = str(user_input.get("user_id") or "").strip() or str(
+                old.get("user_id") or ""
+            )
+            mas = str(user_input.get("mas") or "").strip() or str(
+                old.get("mas") or ""
+            )
             if not access_token or not user_id:
                 errors["base"] = "token_required"
             else:
-                old = self._reauth_entry.data
                 api = ZhongranGasApi(
                     async_get_clientsession(self.hass),
                     access_token=access_token,
                     user_id=user_id,
                     cust_code=str(old.get("cust_code") or ""),
                     cust_name=str(old.get("cust_name") or ""),
-                    mas=mas or str(old.get("mas") or ""),
+                    mas=mas,
                 )
                 try:
                     await api.get_cust_info()
@@ -472,10 +501,10 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     errors["base"] = "cannot_connect"
                 else:
                     data = {
-                        **old,
+                        **self._reauth_entry.data,
                         "access_token": access_token,
                         "user_id": user_id,
-                        "mas": mas or str(old.get("mas") or ""),
+                        "mas": mas,
                         "auth_method": "token",
                     }
                     options = {
@@ -493,7 +522,7 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data_schema=vol.Schema(
                 {
                     vol.Required("access_token"): str,
-                    vol.Required("user_id"): str,
+                    vol.Optional("user_id", default=""): str,
                     vol.Optional("mas", default=""): str,
                 }
             ),
@@ -633,13 +662,14 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     async def _close_login_api(self) -> None:
+        await self._cleanup_captcha()
         if self._api is not None:
             await self._api.close_login_session()
             self._api = None
 
     async def async_finish_flow(self, flow: Any, result: FlowResult) -> FlowResult:
-        if self._api is not None and result.get("type") != FlowResultType.CREATE_ENTRY:
-            await self._close_login_api()
+        # 创建、中止、失败都统一清理独立会话和验证码临时文件。
+        await self._close_login_api()
         return result
 
     @staticmethod
@@ -697,6 +727,15 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 )
                 try:
                     await api.get_cust_info()
+                    if name_changed:
+                        # get_cust_info 不校验月度接口的 idNo。真名错误时
+                        # 账户查询仍可能成功，但月度列表为空、阶梯归零。
+                        rows = await api.get_monthly_usage()
+                        if not rows:
+                            _LOGGER.warning(
+                                "新户主姓名未查到近 12 个月月度用气，拒绝保存"
+                            )
+                            errors["base"] = "monthly_name_mismatch"
                 except GasAuthError as err:
                     _LOGGER.warning("新凭据验证失败（凭据）: %s", err)
                     errors["base"] = "invalid_auth"

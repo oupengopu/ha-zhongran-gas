@@ -83,6 +83,7 @@
       "no_accounts": "这个手机号下没有查到已绑定的燃气户号",
       "invalid_customer": "请选择列表里的燃气户号",
       "invalid_cust_name": "请填写完整户主姓名，不能是 * 开头的打码值",
+      "monthly_name_mismatch": "账户查询成功，但用该真名查不到近 12 个月月度用气。请核对真名后重试",
       "account_mismatch": "登录成功，但这个手机号查不到原来的户号，请确认手机号是否属于原账户",
       "token_required": "accessToken 必填；原配置缺少 userId 时也需补填 userId"
     },

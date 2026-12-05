@@ -9,18 +9,20 @@ Token 导入保留给在线端抓包和旧配置：缴费端（pay）的请求�
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import hashlib
 import logging
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 
 import aiohttp
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.util import dt as dt_util
 
 from .api import GasApiError, GasAuthError, GasSmsError, ZhongranGasApi
 from .const import (
@@ -49,6 +51,41 @@ def _valid_full_name(value: str) -> bool:
     return len(value) >= 2 and "*" not in value and "＊" not in value
 
 
+def _cleanup_stale_captchas(directory: Path, max_age_seconds: int = 900) -> None:
+    """清理超过一定时间的遗留验证码图，避免中途取消流程后长期残留。"""
+    if not directory.is_dir():
+        return
+    cutoff = time.time() - max_age_seconds
+    for entry in directory.iterdir():
+        if entry.suffix not in (".png", ".jpg"):
+            continue
+        try:
+            if entry.stat().st_mtime < cutoff:
+                entry.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
+async def _validate_cust_info_and_monthly(
+    api: ZhongranGasApi, *, check_monthly: bool
+) -> str | None:
+    """校验账户信息；需要时同步校验月度用气（避免真名错误导致阶梯归零）。"""
+    try:
+        await api.get_cust_info()
+        if check_monthly:
+            rows = await api.get_monthly_usage(now=dt_util.now())
+            if not rows:
+                _LOGGER.warning("户主姓名未查到近 12 个月月度用气，拒绝保存")
+                return "monthly_name_mismatch"
+    except GasAuthError as err:
+        _LOGGER.warning("凭据校验失败（凭据）: %s", err)
+        return "invalid_auth"
+    except GasApiError as err:
+        _LOGGER.warning("凭据校验失败（连接）: %s", err)
+        return "cannot_connect"
+    return None
+
+
 STEP_TOKEN_SCHEMA = vol.Schema(
     {
         vol.Required("access_token"): str,
@@ -73,6 +110,7 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def __init__(self) -> None:
         self._api: ZhongranGasApi | None = None
+        self._cookie_jar: aiohttp.CookieJar | None = None
         self._mobile = ""
         self._customers: list[dict[str, str]] = []
         self._chosen_customer: dict[str, str] | None = None
@@ -179,7 +217,8 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "invalid_captcha"
             else:
                 try:
-                    await self._api.send_sms_code(self._mobile, captcha)
+                    async with self._login_session_ctx():
+                        await self._api.send_sms_code(self._mobile, captcha)
                 except GasSmsError as err:
                     _LOGGER.warning("发送短信验证码失败: %s", err)
                     errors["base"] = "sms_send_failed"
@@ -205,7 +244,8 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # 重试前删掉上一张图，避免失败后留下长期可访问的 /local 文件。
         await self._cleanup_captcha()
         try:
-            image = await self._api.fetch_captcha_image(self._mobile)
+            async with self._login_session_ctx():
+                image = await self._api.fetch_captcha_image(self._mobile)
         except GasSmsError as err:
             _LOGGER.warning("图形验证码下载失败: %s", err)
             # 不能把 authCode.do 直接给浏览器：那会新建一个会话，
@@ -259,6 +299,10 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except OSError as err:
                 # 清理失败不应阻断登录；记录路径但不记录手机号或验证码。
                 _LOGGER.warning("图形验证码清理失败 %s: %s", path, err)
+        # 顺手清理超过 15 分钟的遗留验证码图（如用户中途关闭弹窗取消流程）
+        await self.hass.async_add_executor_job(
+            _cleanup_stale_captchas, directory
+        )
 
     # ── 短信登录：短信验证码 ────────────────────────────────
     async def async_step_sms_code(
@@ -274,7 +318,8 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "invalid_sms_code"
             else:
                 try:
-                    await self._api.login_with_sms(self._mobile, code)
+                    async with self._login_session_ctx():
+                        await self._api.login_with_sms(self._mobile, code)
                 except GasAuthError as err:
                     _LOGGER.warning("短信登录失败: %s", err)
                     errors["base"] = "invalid_sms_code"
@@ -392,14 +437,11 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "invalid_cust_name"
             else:
                 self._api.cust_name = name
-                try:
-                    await self._api.get_cust_info()
-                except GasAuthError as err:
-                    _LOGGER.warning("户号真名校验失败（凭据）: %s", err)
-                    errors["base"] = "invalid_auth"
-                except GasApiError as err:
-                    _LOGGER.warning("户号真名校验失败（连接）: %s", err)
-                    errors["base"] = "cannot_connect"
+                err_key = await _validate_cust_info_and_monthly(
+                    self._api, check_monthly=True
+                )
+                if err_key:
+                    errors["base"] = err_key
                 else:
                     self._chosen_customer["cust_name"] = name
                     return await self._create_entry(self._chosen_customer)
@@ -515,6 +557,13 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self.hass.config_entries.async_update_entry(
                         self._reauth_entry, data=data, options=options
                     )
+                    if (
+                        self._reauth_entry.state
+                        is not config_entries.ConfigEntryState.LOADED
+                    ):
+                        await self.hass.config_entries.async_reload(
+                            self._reauth_entry.entry_id
+                        )
                     return self.async_abort(reason="reauth_successful")
 
         return self.async_show_form(
@@ -586,14 +635,11 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "invalid_cust_name"
             else:
                 self._api.cust_name = name
-                try:
-                    await self._api.get_cust_info()
-                except GasAuthError as err:
-                    _LOGGER.warning("重新认证真名校验失败（凭据）: %s", err)
-                    errors["base"] = "invalid_auth"
-                except GasApiError as err:
-                    _LOGGER.warning("重新认证真名校验失败（连接）: %s", err)
-                    errors["base"] = "cannot_connect"
+                err_key = await _validate_cust_info_and_monthly(
+                    self._api, check_monthly=True
+                )
+                if err_key:
+                    errors["base"] = err_key
                 else:
                     return await self._finish_reauth(name)
 
@@ -638,10 +684,30 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self.hass.config_entries.async_update_entry(
             self._reauth_entry, **update_kwargs
         )
+        if (
+            self._reauth_entry.state
+            is not config_entries.ConfigEntryState.LOADED
+        ):
+            await self.hass.config_entries.async_reload(
+                self._reauth_entry.entry_id
+            )
         await self._close_login_api()
         return self.async_abort(reason="reauth_successful")
 
     # ── 登录会话生命周期 ────────────────────────────────────
+    @asynccontextmanager
+    async def _login_session_ctx(self) -> AsyncIterator[None]:
+        """按次创建并及时关闭登录会话，避免用户中途取消弹窗时泄漏 ClientSession。"""
+        assert self._api is not None
+        if self._cookie_jar is None:
+            self._cookie_jar = aiohttp.CookieJar(unsafe=True)
+        session = aiohttp.ClientSession(cookie_jar=self._cookie_jar)
+        self._api.set_login_session(session)
+        try:
+            yield
+        finally:
+            await self._api.close_login_session()
+
     async def _ensure_login_api(
         self, entry_data: dict[str, Any] | None = None
     ) -> None:
@@ -656,16 +722,15 @@ class ZhongranGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             cust_name=str(data.get("cust_name") or ""),
             mas=str(data.get("mas") or ""),
         )
-        # HA 共享 session 用 DummyCookieJar，登录三步需要真实 cookie
-        self._api.set_login_session(
-            aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True))
-        )
+        if self._cookie_jar is None:
+            self._cookie_jar = aiohttp.CookieJar(unsafe=True)
 
     async def _close_login_api(self) -> None:
         await self._cleanup_captcha()
         if self._api is not None:
             await self._api.close_login_session()
             self._api = None
+        self._cookie_jar = None
 
     async def async_finish_flow(self, flow: Any, result: FlowResult) -> FlowResult:
         # 创建、中止、失败都统一清理独立会话和验证码临时文件。
@@ -725,23 +790,11 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     cust_name=new_name if name_changed else old_name,
                     mas=data.get("mas", ""),
                 )
-                try:
-                    await api.get_cust_info()
-                    if name_changed:
-                        # get_cust_info 不校验月度接口的 idNo。真名错误时
-                        # 账户查询仍可能成功，但月度列表为空、阶梯归零。
-                        rows = await api.get_monthly_usage()
-                        if not rows:
-                            _LOGGER.warning(
-                                "新户主姓名未查到近 12 个月月度用气，拒绝保存"
-                            )
-                            errors["base"] = "monthly_name_mismatch"
-                except GasAuthError as err:
-                    _LOGGER.warning("新凭据验证失败（凭据）: %s", err)
-                    errors["base"] = "invalid_auth"
-                except GasApiError as err:
-                    _LOGGER.warning("新凭据验证失败（连接）: %s", err)
-                    errors["base"] = "cannot_connect"
+                err_key = await _validate_cust_info_and_monthly(
+                    api, check_monthly=name_changed
+                )
+                if err_key:
+                    errors["base"] = err_key
 
             if not errors:
                 if name_changed:

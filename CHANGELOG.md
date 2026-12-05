@@ -3,6 +3,17 @@
 本文件按「日期 / 对象 / 原因 / 证据 / 回滚」记录每次会影响运行行为的改动。
 只改文档、注释、测试的提交可以只写一行说明；改接口、配置流程、实体、存储结构必须写全五段。
 
+## 0.3.4 — 2026-12-06（正式版）
+
+- **对象**：`custom_components/zhongran_gas/config_flow.py`、`strings.json`、`translations/zh-Hans.json`、`manifest.json`、`CHANGELOG.md`。
+- **原因**：修复 `v0.3.3` 静态审查发现的 3 个配置流边界问题，并按用户明确通知发布 `0.3.4` 正式版。
+- **行为**：
+  1. 将短信登录独立 `ClientSession` 改为 `_login_session_ctx()` 按次创建并及时关闭（仅在内存 `_cookie_jar` 保留 Cookie），并由 `_cleanup_stale_captchas()` 清理超 15 分钟的遗留验证码图片，防止中途取消弹窗时泄漏会话与文件。
+  2. 为首次短信登录（`async_step_real_name`）与重认证真名确认（`async_step_reauth_real_name`）补齐与选项页一致的 `get_monthly_usage(now=dt_util.now())` 校验，避免真名填错导致阶梯归零；统一 `config.error` 与 `options.error` 的 `monthly_name_mismatch` 文案。
+  3. 重认证（Token 与短信）成功后若配置项不在 `LOADED` 状态（例如 HA 启动首次刷新即失败），显式调用 `async_reload` 立即恢复可用。
+- **证据**：`python -m py_compile`、`strings.json` 与 `translations/zh-Hans.json` 一致性校验、隐私正则扫描均通过；本地无 `aiohttp`/`ruff`，未在本地跑单测及 HA 真机回归。
+- **回滚**：删除 Release/tag `v0.3.4`，HACS 切回 `v0.3.3`（提交 `1060851`）；配置 entry 和存储结构未变，不需要数据迁移。
+
 ## 0.3.3 — 2026-12-06（正式版）
 
 - **对象**：`custom_components/zhongran_gas/`（`api.py`、`config_flow.py`、`const.py`、`strings.json`、`translations/zh-Hans.json`、`manifest.json`）、`README.md`、`docs/`、`CHANGELOG.md`、`tests/test_api_login.py`。

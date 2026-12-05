@@ -3,6 +3,14 @@
 本文件按「日期 / 对象 / 原因 / 证据 / 回滚」记录每次会影响运行行为的改动。
 只改文档、注释、测试的提交可以只写一行说明；改接口、配置流程、实体、存储结构必须写全五段。
 
+## 0.3.2-beta.4 — 2026-12-06（测试版）
+
+- **对象**：`config_flow.py`、`strings.json`、`translations/zh-Hans.json`、`manifest.json`，并包含提交 `bb24ff0` 的 README 实体名修正。
+- **原因**：用户审查 beta.3 后指定修复第 3、2、4 项，并明确通知发布测试版。
+- **行为**：选项页改真名增加月度用气空列表拦截；Token 重认证只强制新 accessToken，userId/mas 留空继承有效旧值；短信发送后及流程结束清理验证码。文档统一为实际实体 `sensor.gas_gas_info`。不改实体 ID、日用量或阶梯算法。
+- **证据**：14 项 API 单测、`py_compile`、改动文件 Ruff、翻译一致性、配置流冒烟测试全部通过；新增覆盖验证码清理、Token 单字段更新、错误真名拒绝保存。真实 HA 流程待用户测试。
+- **回滚**：删除 Release/tag `v0.3.2-beta.4`，HACS 退回 `v0.3.2-beta.3`；正式 Latest 保持 `v0.2.4`。
+
 ## 未发布 — 2026-12-06（三项配置流修复）
 
 - **对象**：`custom_components/zhongran_gas/config_flow.py`、`strings.json`、`translations/zh-Hans.json`；README 同步说明。不改版本号、实体 ID、日用量或阶梯算法。

@@ -74,6 +74,7 @@
 如果 HA 里的短信登录失败，可以先用独立探针确认是账号/接口问题还是 HA 配置问题：
 
 ```bash
+python -m pip install aiohttp   # 本机第一次跑探针需要
 python scripts/sms_login_probe.py --mobile 13800138000
 ```
 

@@ -21,7 +21,12 @@ import tempfile
 import types
 from pathlib import Path
 
-import aiohttp
+try:
+    import aiohttp
+except ModuleNotFoundError as err:  # pragma: no cover - 只影响本地探针
+    raise SystemExit(
+        "探针需要 aiohttp：先运行 python -m pip install aiohttp"
+    ) from err
 
 COMPONENT_DIR = (
     Path(__file__).resolve().parents[1]
